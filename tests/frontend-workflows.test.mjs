@@ -9,6 +9,7 @@ const deferred = () => {
   })
   return { promise, resolve }
 }
+const updateContextMock = { useAppUpdate: () => ({ setInstallGuard() {} }) }
 const settle = async () => {
   for (let i = 0; i < 8; i += 1) await Promise.resolve()
 }
@@ -266,12 +267,14 @@ test("关闭自动更新后每次重启仍检查并提示新版本，不自动�
     harness.hide()
   }
   assert.deepEqual(checks, [
+    ["app_update_started", undefined],
     ["app_update_check", { reason: "startup" }],
+    ["app_update_started", undefined],
     ["app_update_check", { reason: "startup" }],
   ])
 })
 
-test("更新状态读取失败不重复通知，轮询恢复后仍能提示新版本", async (t) => {
+test("更新状态读取失败保留错误但不弹通知，轮询恢复后仍能提示新版本", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
   let failStatus = true
   const harness = sourceHarness({
@@ -293,25 +296,37 @@ test("更新状态读取失败不重复通知，轮询恢复后仍能提示新�
   t.mock.timers.tick(0)
   await settle()
   harness.render(Provider)
-  assert.equal(harness.notifications.length, 1)
-  assert.equal(harness.notifications[0].type, "error")
+  assert.match(harness.render(Provider).props.value.error, /offline/)
+  assert.equal(harness.notifications.length, 0)
   t.mock.timers.tick(5_000)
   await settle()
   harness.render(Provider)
-  assert.equal(harness.notifications.length, 1)
+  assert.equal(harness.notifications.length, 0)
   failStatus = false
   t.mock.timers.tick(5_000)
   await settle()
   const tree = harness.render(Provider)
   assert.equal(tree.props.value.error, null)
-  assert.equal(harness.notifications.length, 2)
-  assert.match(harness.notifications[1].message, /发现新版本/)
+  assert.equal(harness.notifications.length, 1)
+  assert.match(harness.notifications[0].message, /发现新版本/)
 })
 
 test("自动更新偏好保存失败时不开始下载，安装失败保留已下载版本并允许重试", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] })
   const calls = []
-  const ready = { phase: "ready", version: "0.2.0", autoUpdate: false }
+  const previousDocument = globalThis.document
+  globalThis.document = {
+    documentElement: { classList: { contains: () => false } },
+  }
+  t.after(() => {
+    globalThis.document = previousDocument
+  })
+  const ready = {
+    phase: "ready",
+    version: "0.2.0",
+    autoUpdate: false,
+    installBlocked: false,
+  }
   const harness = sourceHarness({
     "@/lib/runtime": { isDesktopRuntime: () => true },
     "@/lib/settings": {
@@ -337,6 +352,8 @@ test("自动更新偏好保存失败时不开始下载，安装失败保留已�
     harness.render(Provider).props.value.error,
     /保存自动更新设置失败/
   )
+  t.mock.timers.tick(0)
+  await settle()
   await harness.render(Provider).props.value.install()
   const context = harness.render(Provider).props.value
   assert.equal(context.status.phase, "ready")
@@ -362,7 +379,9 @@ test("恢复数据库后重建字典和历史视图，保留其他工作台状�
     requestIdleCallback: () => 1,
     cancelIdleCallback: () => {},
   }
-  const harness = sourceHarness({})
+  const harness = sourceHarness({
+    "@/components/update-provider": updateContextMock,
+  })
   t.after(() => {
     harness.hide()
     globalThis.window = previousWindow
@@ -627,10 +646,15 @@ test("扫描上限和解密方式提交单项更新，校验和保存失败保�
   const { EngineSettingsPanel } = harness.load(
     "src/components/home/engine-settings-panel.tsx"
   )
-  const card = () =>
+  const recoveryCard = () =>
     find(
       harness.render(EngineSettingsPanel),
       (node) => node.type === "DefaultRecoveryCard"
+    ).props
+  const card = () =>
+    find(
+      harness.render(EngineSettingsPanel),
+      (node) => node.type === "ExtractionBehaviorSettings"
     ).props
   card()
   await new Promise((resolve) => setTimeout(resolve, 0))
@@ -640,14 +664,14 @@ test("扫描上限和解密方式提交单项更新，校验和保存失败保�
     card().onScanLimitChange(invalid)
     card().onSaveScanLimit()
     await settle()
-    assert.equal(card().messageError, true)
+    assert.equal(recoveryCard().messageError, true)
     assert.equal(updates.length, 0)
   }
   card().onScanLimitChange("0")
   card().onSaveScanLimit()
   await settle()
   assert.deepEqual(updates, [{ kind: "scanMaxFilesPerDirectory", value: 0 }])
-  card().onChange("gpuPreferred")
+  recoveryCard().onChange("gpuPreferred")
   await settle()
   assert.deepEqual(updates, [
     { kind: "scanMaxFilesPerDirectory", value: 0 },
@@ -660,7 +684,7 @@ test("扫描上限和解密方式提交单项更新，校验和保存失败保�
   assert.equal(updates.length, 3)
   assert.deepEqual(updates[2], { kind: "scanMaxFilesPerDirectory", value: 25 })
   assert.equal(card().scanLimitValue, "25")
-  assert.equal(card().messageError, true)
+  assert.equal(recoveryCard().messageError, true)
   assert.equal(card().message, null)
   assert.equal(harness.notifications.at(-1).type, "error")
   assert.match(harness.notifications.at(-1).message, /disk unavailable/)
@@ -669,7 +693,7 @@ test("扫描上限和解密方式提交单项更新，校验和保存失败保�
   await settle()
   assert.equal(updates.length, 4)
   assert.deepEqual(updates[3], { kind: "scanMaxFilesPerDirectory", value: 25 })
-  assert.equal(card().messageError, false)
+  assert.equal(recoveryCard().messageError, false)
   assert.equal(card().scanLimitValue, "25")
 })
 
@@ -1831,7 +1855,9 @@ test("工作台与设置分类的放弃操作在导航前调用草稿清除接�
     requestIdleCallback: () => 1,
     cancelIdleCallback() {},
   }
-  const pageHarness = sourceHarness({})
+  const pageHarness = sourceHarness({
+    "@/components/update-provider": updateContextMock,
+  })
   const settingsHarness = sourceHarness({})
   t.after(() => {
     pageHarness.hide()
@@ -2446,7 +2472,7 @@ test("重新探测会同步恢复后的解压设置，普通切页保留输入",
   const card = () =>
     find(
       harness.render(EngineSettingsPanel),
-      (node) => node.type === "DefaultRecoveryCard"
+      (node) => node.type === "ExtractionBehaviorSettings"
     ).props
   card()
   await new Promise((resolve) => setTimeout(resolve, 0))
@@ -2457,7 +2483,10 @@ test("重新探测会同步恢复后的解压设置，普通切页保留输入",
   settings = {
     recovery: { flattenOutputDirectories: true, scanMaxFilesPerDirectory: 0 },
   }
-  card().onRefresh()
+  find(
+    harness.render(EngineSettingsPanel),
+    (node) => node.type === "DefaultRecoveryCard"
+  ).props.onRefresh()
   await settle()
   assert.equal(card().appSettings.recovery.flattenOutputDirectories, true)
   harness.hide()

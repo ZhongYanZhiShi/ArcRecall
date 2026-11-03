@@ -26,7 +26,7 @@
     "signing:remember": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/signing-password.ps1 -Action Remember",
     "signing:forget": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File ./scripts/signing-password.ps1 -Action Forget",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --test",
+    "test": "node --experimental-strip-types --test tests/*.test.mjs scripts/*.test.mjs scripts/*.test.ts",
     "format": "oxfmt",
     "format:check": "oxfmt --check",
     "typecheck": "tsc --noEmit",
