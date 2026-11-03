@@ -325,78 +325,6 @@ fn helper_start(app: AppHandle, state: State<'_, Arc<Helper>>) {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn waiting_child() -> Child {
-        hidden_command(Path::new("powershell.exe"))
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .spawn()
-            .unwrap()
-    }
-
-    fn progress(phase: &str) -> Progress {
-        Progress {
-            helper_pid: std::process::id(),
-            phase: phase.into(),
-            version: "2.0.0".into(),
-            theme: "dark".into(),
-            message: "测试阶段".into(),
-            error: None,
-            retryable: false,
-            preview: true,
-        }
-    }
-
-    #[test]
-    fn handoff_requires_ready_signal_and_reports_failure_without_exiting_parent() {
-        let root = tempfile::Builder::new()
-            .prefix("[测试分组] 更新会话 ")
-            .tempdir()
-            .unwrap();
-        let mut child = waiting_child();
-        assert!(wait_for_helper(&mut child, root.path(), Duration::from_millis(100)).is_err());
-        assert!(child.try_wait().unwrap().is_none());
-        write_json(&root.path().join(STATUS), &progress("verifying")).unwrap();
-        assert!(wait_for_helper(&mut child, root.path(), Duration::from_millis(100)).is_err());
-        write_json(&root.path().join(STATUS), &progress("waiting")).unwrap();
-        assert!(wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).is_ok());
-        let mut failed = progress("failed");
-        failed.error = Some("签名校验失败".into());
-        write_json(&root.path().join(STATUS), &failed).unwrap();
-        assert_eq!(
-            wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).unwrap_err(),
-            "签名校验失败"
-        );
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).is_err());
-    }
-
-    #[test]
-    fn installer_is_held_against_changes_while_running() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("测试安装包.exe");
-        fs::write(&path, b"fixture").unwrap();
-        let lock = OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .unwrap();
-        assert!(fs::write(&path, b"changed").is_err());
-        assert!(fs::remove_file(&path).is_err());
-        assert_eq!(fs::read(&path).unwrap(), b"fixture");
-        drop(lock);
-        fs::remove_file(&path).unwrap();
-    }
-}
-
 fn verified_package(app: &AppHandle, helper: &Helper) -> Result<File, String> {
     let request = helper.request.as_ref().ok_or("缺少更新信息。")?;
     let native = app.updater().map_err(|e| e.to_string())?;
@@ -530,4 +458,76 @@ pub(crate) fn acknowledge_start(app: &AppHandle) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn waiting_child() -> Child {
+        hidden_command(Path::new("powershell.exe"))
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 30",
+            ])
+            .spawn()
+            .unwrap()
+    }
+
+    fn progress(phase: &str) -> Progress {
+        Progress {
+            helper_pid: std::process::id(),
+            phase: phase.into(),
+            version: "2.0.0".into(),
+            theme: "dark".into(),
+            message: "测试阶段".into(),
+            error: None,
+            retryable: false,
+            preview: true,
+        }
+    }
+
+    #[test]
+    fn handoff_requires_ready_signal_and_reports_failure_without_exiting_parent() {
+        let root = tempfile::Builder::new()
+            .prefix("[测试分组] 更新会话 ")
+            .tempdir()
+            .unwrap();
+        let mut child = waiting_child();
+        assert!(wait_for_helper(&mut child, root.path(), Duration::from_millis(100)).is_err());
+        assert!(child.try_wait().unwrap().is_none());
+        write_json(&root.path().join(STATUS), &progress("verifying")).unwrap();
+        assert!(wait_for_helper(&mut child, root.path(), Duration::from_millis(100)).is_err());
+        write_json(&root.path().join(STATUS), &progress("waiting")).unwrap();
+        assert!(wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).is_ok());
+        let mut failed = progress("failed");
+        failed.error = Some("签名校验失败".into());
+        write_json(&root.path().join(STATUS), &failed).unwrap();
+        assert_eq!(
+            wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).unwrap_err(),
+            "签名校验失败"
+        );
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(wait_for_helper(&mut child, root.path(), Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn installer_is_held_against_changes_while_running() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("测试安装包.exe");
+        fs::write(&path, b"fixture").unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        assert!(fs::write(&path, b"changed").is_err());
+        assert!(fs::remove_file(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"fixture");
+        drop(lock);
+        fs::remove_file(&path).unwrap();
+    }
 }
