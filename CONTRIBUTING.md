@@ -72,6 +72,23 @@ cargo fmt --all
 
 项目目前不强制提交信息格式。
 
+## 本机发布环境
+
+`pnpm release` 和 `pnpm package` 在子 PowerShell 中准备编译环境。针对 Intel 13/14 代 K 系列的混合架构 CPU，默认尝试按系统拓扑选择当前进程可用的能效核心，并在未指定 `CARGO_BUILD_JOBS` 时设为 4。这个措施曾解决本机发布时跨依赖出现的编译器访问异常，不代表已经确认硬件故障。它只影响本次进程及子进程，不修改 BIOS、系统电源配置或父终端。其他 CPU 保留原设置；探测失败会提示并回退。
+
+可通过 `ARC_RELEASE_CPU=default` 禁用选择，或用 `ARC_RELEASE_CPU=efficiency` 强制选择能效核心（不可用时停止）。直接调用 `pnpm release:local` 不经过 PowerShell 环境准备；推荐使用 `pnpm release`。
+
+GitHub 附件上传前会以最多 12 秒的无凭据请求探测 `uploads.github.com` 直连。可用时仅为上传子进程追加该域名到 `NO_PROXY`，保留原有例外和其他 API 的代理配置；不可用则沿用原网络配置。`ARC_RELEASE_UPLOAD_ROUTE` 支持 `auto`（默认）、`direct`（探测失败即停止）和 `proxy`（完全沿用现有配置，不额外探测）。探测成功只代表连接可用，不保证大文件吞吐量。
+
+每次附件上传默认最多等待 600 秒；可设置 `ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS` 为 60–7200 秒。上传失败或超时会保留本地产物及草稿，不自动覆盖同名附件，也不会正式发布。按输出中的产物目录核对草稿后，可用 `gh release upload` 补传缺失附件；正式发布前仍需核验五个附件的大小、SHA-256 和更新清单。避免直接重跑构建命令或用 `--clobber` 覆盖未经核对的附件。
+
+```powershell
+$env:ARC_RELEASE_CPU = 'efficiency'
+$env:ARC_RELEASE_UPLOAD_ROUTE = 'direct'
+$env:ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS = '1200'
+pnpm release
+```
+
 ## 许可证
 
 提交贡献即表示你同意相关内容按照 [Apache License 2.0](./LICENSE) 授权。

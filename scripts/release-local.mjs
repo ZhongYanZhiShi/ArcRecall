@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process"
+import { uploadOptions } from "./release-network.mjs"
 import { createHash } from "node:crypto"
 import {
   copyFileSync,
@@ -79,13 +80,19 @@ export function execute(command, args, options = {}) {
     executable = entry.endsWith(".exe") ? entry : process.execPath
     arguments_ = entry.endsWith(".exe") ? args : [entry, ...args]
   }
+  const upload =
+    command === "gh" && args[0] === "release" && args[1] === "upload"
+      ? uploadOptions({ ...process.env, ...options.env })
+      : {}
   const result = spawnSync(executable, arguments_, {
+    timeout: upload.timeout ?? options.timeout,
     cwd: options.cwd ?? ROOT,
     env: {
       ...process.env,
       GH_HOST: "github.com",
       GH_PROMPT_DISABLED: "1",
       ...options.env,
+      ...upload.env,
     },
     encoding: "utf8",
     stdio: options.capture ? "pipe" : "inherit",
@@ -93,6 +100,11 @@ export function execute(command, args, options = {}) {
     maxBuffer: 16 * 1024 * 1024,
   })
   if (result.error || result.status !== 0) {
+    if (upload.timeout) {
+      throw new Error(
+        `附件上传失败（${result.error?.code ?? result.status}）。本地产物已保留；请先核对草稿附件，勿直接覆盖。可用 ARC_RELEASE_UPLOAD_ROUTE=direct 或 proxy 切换网络路径，ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS 调整超时。`
+      )
+    }
     // Do not echo the environment or subprocess output: it may contain credentials.
     throw new Error(
       `${command} ${args[0] ?? ""} 执行失败（${result.error?.code ?? result.status}），发布已停止。`

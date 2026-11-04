@@ -24,6 +24,8 @@ try {
 
     . (Join-Path $PSScriptRoot 'prepare-release-environment.ps1')
     Initialize-ReleaseEnvironment
+    . (Join-Path $PSScriptRoot 'release-cpu.ps1')
+    Initialize-ReleaseCpu
 
     if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
         $keyPath = Join-Path $env:USERPROFILE '.tauri/arc-recall.key'
