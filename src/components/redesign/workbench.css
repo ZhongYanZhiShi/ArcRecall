@@ -1037,7 +1037,7 @@ html.byte.light {
 /* Finished tasks keep primary results in the viewport; details can still expand. */
 .byte [data-workbench="extract"][data-task-completed="true"] {
   & [data-slot="workbench-page-content"] {
-    padding-top: 18px;
+    padding-top: 12px;
     padding-bottom: 12px;
   }
   & .byte-archive-heading .byte-lead {

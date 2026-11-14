@@ -228,9 +228,13 @@ async function mockDesktop(
         },
         async invoke(command, args) {
           if (command === "plugin:window|is_minimized") return false
+          if (command === "desktop_launch_list") return []
+          if (command === "desktop_integration_status")
+            return { supported: true, contextMenu: false, setupCompleted: true }
           if (command === "plugin:event|listen") return 1
           if (
             command === "plugin:event|unlisten" ||
+            command === "app_update_started" ||
             command === "log_write" ||
             command === "open_output_directory"
           )
