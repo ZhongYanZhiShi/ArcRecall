@@ -61,6 +61,7 @@ cargo test --workspace --all-targets --all-features
 - `pnpm test:desktop:compression` 在真实 Tauri/WebView2 中验证压缩预设、历史重试、密码重新确认、输出冲突保留、备份恢复和重启持久化。
 - `pnpm test:desktop:archive-extensions` 在隔离数据目录及专用测试注册表键中验证首次推荐设置、右键菜单开关、第二实例交接、分卷与补卷、空间预检、嵌套结果树和压缩队列重启恢复。
 - `pnpm test:desktop:batch-compression` 验证分别打包、顺序调整、缺失来源失败后继续、失败项重试、自动校验及独立复查输出。
+- Windows CI 也运行 `test:desktop:checkpoints`、`test:desktop:additional-formats`、`test:desktop:background-settings`、`test:desktop:duplicates` 和 `test:desktop:preview-index`，分别覆盖断点重启、新格式、后台偏好、重复归档与完整目录索引。可用 `pnpm` 单独执行对应脚本。
 
 执行 `pnpm install` 会启用提交前钩子。每次提交前，
 钩子都会执行 Oxfmt 和 `cargo fmt` 格式检查；如果检查失败，请先运行：

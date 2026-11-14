@@ -58,6 +58,7 @@ Tests should protect observable behavior and concrete regression risks:
 - Simple assignments, fixed display copy, and path joins do not each need a test; compatibility, input boundaries, and security constraints still need coverage.
 - Use reproducible fixtures and temporary directories. Diagnostics that depend on private local archives or history databases do not belong in the regression suite.
 - `pnpm test:ui` checks rendering and interactions; browser tests with mocked IPC do not replace native integration checks in `pnpm test:desktop`.
+- Windows CI also runs `test:desktop:archive-extensions`, `test:desktop:checkpoints`, `test:desktop:additional-formats`, `test:desktop:background-settings`, `test:desktop:duplicates`, and `test:desktop:preview-index`. Run individual scripts with `pnpm` to verify extraction limits and window relaunch, checkpoint restart, formats, background preferences, duplicate archives, and indexed previews.
 
 Running `pnpm install` enables the pre-commit hook. Before each commit, it
 checks Oxfmt and `cargo fmt`; if the check fails, run:

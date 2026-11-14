@@ -95,6 +95,24 @@ jobs:
       - name: Test restore refresh, preview navigation and native import lifecycle
         run: pnpm test:desktop:improvements
 
+      - name: Test extraction limits and hidden-window relaunch
+        run: pnpm test:desktop:archive-extensions
+
+      - name: Test password recovery checkpoint restart
+        run: pnpm test:desktop:checkpoints
+
+      - name: Test additional archive formats
+        run: pnpm test:desktop:additional-formats
+
+      - name: Test background preferences and power requests
+        run: pnpm test:desktop:background-settings
+
+      - name: Test duplicate archives and historical output
+        run: pnpm test:desktop:duplicates
+
+      - name: Test indexed preview and selective extraction
+        run: pnpm test:desktop:preview-index
+
       - name: Upload UI test evidence
         if: always()
         uses: actions/upload-artifact@v4
