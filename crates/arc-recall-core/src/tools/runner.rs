@@ -9,6 +9,13 @@ use std::sync::mpsc::{self, SyncSender};
 use std::thread;
 use std::time::{Duration, Instant};
 
+static LOW_LOAD: AtomicBool = AtomicBool::new(false);
+
+/// Applies to subsequently prepared external processes, never the UI process.
+pub fn set_low_load(enabled: bool) {
+    LOW_LOAD.store(enabled, Ordering::Relaxed);
+}
+
 #[cfg(windows)]
 #[path = "windows_job.rs"]
 mod windows_job;
@@ -20,9 +27,14 @@ struct ManagedChild {
 }
 
 impl ManagedChild {
+    #[cfg(test)]
     fn spawn(command: &mut Command) -> io::Result<Self> {
+        Self::spawn_with_profile(command, false)
+    }
+
+    fn spawn_with_profile(command: &mut Command, _low_load: bool) -> io::Result<Self> {
         #[cfg(windows)]
-        let job = windows_job::ProcessJob::new()?;
+        let job = windows_job::ProcessJob::with_low_load(_low_load)?;
         let child = command.spawn()?;
         let managed = Self {
             child,
@@ -91,6 +103,7 @@ impl CancellationToken {
 
 #[derive(Debug, Clone)]
 pub struct ProcessRequest {
+    pub low_load: bool,
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub current_dir: Option<PathBuf>,
@@ -103,11 +116,15 @@ pub struct ProcessRequest {
     pub stdin_bytes: Option<Vec<u8>>,
     pub timeout: Duration,
     pub max_output_bytes: usize,
+    /// Spool stdout losslessly to a newly created file, with a separate disk limit.
+    /// The in-memory stdout remains bounded by max_output_bytes.
+    pub stdout_file: Option<(PathBuf, u64)>,
 }
 
 impl ProcessRequest {
     pub fn new(program: impl Into<PathBuf>) -> Self {
         Self {
+            low_load: LOW_LOAD.load(Ordering::Relaxed),
             program: program.into(),
             args: Vec::new(),
             current_dir: None,
@@ -115,6 +132,7 @@ impl ProcessRequest {
             stdin_bytes: None,
             timeout: Duration::from_secs(30),
             max_output_bytes: 1024 * 1024,
+            stdout_file: None,
         }
     }
 }
@@ -208,7 +226,21 @@ fn run_process_impl(
     }
     configure_hidden_window(&mut command);
 
-    let mut child = ManagedChild::spawn(&mut command).map_err(ProcessRunnerError::Spawn)?;
+    let spool = request
+        .stdout_file
+        .as_ref()
+        .map(|(path, limit)| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+                .map(|file| (file, *limit))
+        })
+        .transpose()
+        .map_err(ProcessRunnerError::Output)?;
+
+    let mut child = ManagedChild::spawn_with_profile(&mut command, request.low_load)
+        .map_err(ProcessRunnerError::Spawn)?;
     if let Some(input) = &request.stdin_bytes {
         let mut stdin = child
             .stdin
@@ -232,7 +264,12 @@ fn run_process_impl(
     let (sender, receiver) = mpsc::sync_channel(32);
     let stderr_sender = observe_stderr.then(|| sender.clone());
     let stdout_reader = thread::spawn(move || {
-        read_capped_observed(stdout, output_limit, observe_stdout.then_some(sender))
+        read_output(
+            stdout,
+            output_limit,
+            observe_stdout.then_some(sender),
+            spool,
+        )
     });
     let stderr_reader =
         thread::spawn(move || read_capped_observed(stderr, output_limit, stderr_sender));
@@ -284,15 +321,26 @@ fn run_process_impl(
 }
 
 fn read_capped_observed(
+    reader: impl Read,
+    limit: usize,
+    sender: Option<SyncSender<String>>,
+) -> io::Result<CapturedOutput> {
+    read_output(reader, limit, sender, None)
+}
+
+fn read_output(
     mut reader: impl Read,
     limit: usize,
     sender: Option<SyncSender<String>>,
+    mut spool: Option<(std::fs::File, u64)>,
 ) -> io::Result<CapturedOutput> {
     let mut captured = Vec::with_capacity(limit.min(64 * 1024));
     let mut buffer = [0u8; 16 * 1024];
     let mut truncated = false;
     let mut line = Vec::new();
     let mut oversized = false;
+    let mut written = 0u64;
+    let mut spool_error = None;
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -301,7 +349,18 @@ fn read_capped_observed(
         let remaining = limit.saturating_sub(captured.len());
         let keep = remaining.min(read);
         captured.extend_from_slice(&buffer[..keep]);
-        truncated |= keep < read;
+        if let Some((file, disk_limit)) = &mut spool {
+            let count = disk_limit.saturating_sub(written).min(read as u64) as usize;
+            if spool_error.is_none()
+                && let Err(error) = file.write_all(&buffer[..count])
+            {
+                spool_error = Some(error);
+            }
+            written += count as u64;
+            truncated |= count < read;
+        } else {
+            truncated |= keep < read;
+        }
         if let Some(sender) = &sender {
             for &byte in &buffer[..read] {
                 if byte == b'\n' {
@@ -317,6 +376,9 @@ fn read_capped_observed(
                 }
             }
         }
+    }
+    if let Some(error) = spool_error {
+        return Err(error);
     }
     if let Some(sender) = sender
         && !line.is_empty()
@@ -384,6 +446,20 @@ pub fn strawberry_perl_path_entries(perl_executable: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spooled_stdout_is_lossless_beyond_memory_cap_and_reports_disk_truncation() {
+        let directory = tempfile::tempdir().unwrap();
+        let bytes = "目录条目\n".repeat(5000).into_bytes();
+        for cap in [bytes.len() as u64, 25] {
+            let path = directory.path().join(format!("output-{cap}"));
+            let file = std::fs::File::create(&path).unwrap();
+            let captured = read_output(bytes.as_slice(), 12, None, Some((file, cap))).unwrap();
+            assert_eq!(captured.bytes.len(), 12);
+            assert_eq!(captured.truncated, cap < bytes.len() as u64);
+            assert_eq!(std::fs::read(path).unwrap(), bytes[..cap as usize]);
+        }
+    }
 
     #[test]
     fn oversized_status_lines_are_discarded_and_capture_stays_bounded() {

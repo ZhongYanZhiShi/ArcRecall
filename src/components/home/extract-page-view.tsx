@@ -1,4 +1,5 @@
 import { ArchivePreviewButton } from "./archive-preview"
+import { ArchiveDuplicates } from "./archive-duplicates"
 import { FullText } from "@/components/home/full-text"
 import {
   ChevronRight,
@@ -96,6 +97,7 @@ type ExtractPageViewProps = {
   openWhenDone: boolean
   setOpenWhenDone: React.Dispatch<React.SetStateAction<boolean>>
   recursive: boolean
+  maxDepth: number
   setRecursive: React.Dispatch<React.SetStateAction<boolean>>
   computeMode: RecoveryComputeMode
   computeModeBusy: boolean
@@ -151,6 +153,7 @@ export function ExtractPageView({
   openWhenDone,
   setOpenWhenDone,
   recursive,
+  maxDepth,
   setRecursive,
   computeMode,
   computeModeBusy,
@@ -354,6 +357,12 @@ export function ExtractPageView({
                     />
                   )}
                   {analysis ? (
+                    <ArchiveDuplicates
+                      paths={[analysis.archivePath]}
+                      disabled={busy || running}
+                    />
+                  ) : null}
+                  {analysis ? (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -381,7 +390,8 @@ export function ExtractPageView({
                     {dragOver ? "松开，看看里面有什么。" : "打开压缩包。"}
                   </h1>
                   <CardDescription className="max-w-lg text-xs leading-relaxed text-pretty">
-                    支持 7z / ZIP / RAR，可识别错误后缀、无后缀及内嵌归档
+                    支持 7z / ZIP / RAR / TAR / GZIP /
+                    XZ，可识别错误后缀和嵌套归档
                   </CardDescription>
                 </CardHeader>
                 <CardContent className="flex flex-col items-start gap-3 px-0 pt-6 pb-8">
@@ -519,7 +529,7 @@ export function ExtractPageView({
                       递归解密
                     </FieldLabel>
                     <FieldDescription className="text-xs">
-                      最多 5 层、100 个归档
+                      最多 {maxDepth} 层、100 个归档
                     </FieldDescription>
                   </FieldContent>
                   <Switch
@@ -650,7 +660,8 @@ export function ExtractPageView({
                   outputPath={outputSummaryLabel}
                   outputMode={outputMode}
                   computeMode={computeMode}
-                  recursive={recursive}
+                  recursive={task?.recursiveEnabled ?? recursive}
+                  maxDepth={task?.recursiveMaxDepth ?? maxDepth}
                 />
               </PreflightContainer>
               <div className="space-y-3 p-4">
@@ -871,11 +882,13 @@ function TaskPreflight({
   outputMode,
   computeMode,
   recursive,
+  maxDepth,
 }: {
   outputPath: string
   outputMode: OutputMode
   computeMode: RecoveryComputeMode
   recursive: boolean
+  maxDepth: number
 }) {
   const collisionPolicy =
     outputMode === "sibling" ? "新建序号目录，不覆盖" : "自动改名，不覆盖"
@@ -897,7 +910,7 @@ function TaskPreflight({
         <PreflightItem label="计算方式" value={computePolicy} />
         <PreflightItem
           label="任务控制"
-          value={`${recursive ? "最多扫描 5 层" : "仅主归档"} · 可取消，请保持应用开启`}
+          value={`${recursive ? `最多扫描 ${maxDepth} 层` : "仅主归档"} · 可取消，请保持应用开启`}
         />
       </div>
     </div>

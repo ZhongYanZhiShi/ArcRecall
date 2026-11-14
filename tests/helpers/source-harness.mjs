@@ -58,6 +58,9 @@ export function sourceHarness(overrides) {
       if (!(index in slots)) slots[index] = { current: initial }
       return slots[index]
     },
+    useId() {
+      return `test-id-${cursor++}`
+    },
     useMemo: memo,
     useCallback(fn, deps) {
       return memo(() => fn, deps)

@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label"
 import { Checkbox } from "@/components/ui/checkbox"
 import { QueuePresetApply } from "@/components/home/queue-preset-apply"
 import { BatchIntegrityCheck } from "@/components/home/batch-integrity-check"
+import { ArchiveDuplicates } from "@/components/home/archive-duplicates"
 import {
   archiveNameFromPath,
   hasIncompleteRecursiveScan,
@@ -44,6 +45,7 @@ export function RecoveryQueuePanel({
   const [selected, setSelected] = React.useState<Set<number>>(new Set())
   const [presetBusy, setPresetBusy] = React.useState(false)
   const [integrityBusy, setIntegrityBusy] = React.useState(false)
+  const [duplicatesBusy, setDuplicatesBusy] = React.useState(false)
   if (queue.items.length === 0) return null
   const waiting = queue.items.filter(
     (item) => item.state === "waiting" && !item.blockedReason
@@ -56,7 +58,7 @@ export function RecoveryQueuePanel({
     .filter((item) => selected.has(item.id))
     .map((item) => item.id)
   const editingDisabled =
-    disabled || queue.running || presetBusy || integrityBusy
+    disabled || queue.running || presetBusy || integrityBusy || duplicatesBusy
   const failed = queue.items.some(
     (item) =>
       !item.blockedReason &&
@@ -180,14 +182,16 @@ export function RecoveryQueuePanel({
         </Button>
         <QueuePresetApply
           ids={selectedWaitingIds}
-          disabled={disabled || queue.running || integrityBusy}
+          disabled={
+            disabled || queue.running || integrityBusy || duplicatesBusy
+          }
           onBusyChange={setPresetBusy}
         />
         <BatchIntegrityCheck
           paths={queue.items
             .filter((item) => selected.has(item.id))
             .map((item) => item.path)}
-          disabled={disabled || queue.running || presetBusy}
+          disabled={disabled || queue.running || presetBusy || duplicatesBusy}
           onBusyChange={setIntegrityBusy}
           onSelectPassed={(paths) =>
             setSelected(
@@ -201,6 +205,22 @@ export function RecoveryQueuePanel({
                   )
                   .map((item) => item.id)
               )
+            )
+          }
+        />
+        <ArchiveDuplicates
+          paths={waiting
+            .filter((item) => selected.has(item.id))
+            .map((item) => item.path)}
+          disabled={disabled || queue.running || presetBusy || integrityBusy}
+          onBusyChange={setDuplicatesBusy}
+          onRemove={(path) =>
+            recoveryQueue.removeMany(
+              waiting
+                .filter(
+                  (item) => archivePathKey(item.path) === archivePathKey(path)
+                )
+                .map((item) => item.id)
             )
           }
         />

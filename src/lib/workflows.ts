@@ -40,6 +40,9 @@ export type TaskRecord = {
   skippedScanDirectories: string[]
 }
 export type ArchivePreview = {
+  sessionId: string
+  matchedCount: number
+  selectionError: string | null
   entries: {
     path: string
     size: number
@@ -104,9 +107,32 @@ export function exportTaskRecords(
 }
 export function previewArchive(
   path: string,
-  password: string
+  password: string,
+  id?: string
 ): Promise<ArchivePreview> {
-  return invoke("archive_preview", { path, password: password || null })
+  return invoke("archive_preview", { path, password: password || null, id })
+}
+
+export type ArchivePreviewQuery = {
+  text: string
+  kind: "all" | "files" | "directories"
+  extension: string
+  skip: number
+}
+export function queryArchivePreview(
+  id: string,
+  query: ArchivePreviewQuery
+): Promise<ArchivePreview> {
+  return invoke("archive_preview_query", { id, query })
+}
+export function selectArchivePreviewMatches(
+  id: string,
+  query: ArchivePreviewQuery
+): Promise<string[]> {
+  return invoke("archive_preview_matches", { id, query })
+}
+export function closeArchivePreview(id: string): Promise<void> {
+  return invoke("archive_preview_close", { id })
 }
 
 export function removeGroupMembers(name: string, ids: number[]): Promise<void> {

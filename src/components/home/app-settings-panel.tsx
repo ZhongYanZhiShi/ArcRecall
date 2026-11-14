@@ -4,6 +4,7 @@ import { CircleAlert, RefreshCw } from "lucide-react"
 import * as React from "react"
 import { toast } from "sonner"
 import { DesktopSettings } from "./desktop-settings"
+import { BackgroundSettings } from "./background-settings"
 import { AppUpdatePanel } from "@/components/home/app-update-panel"
 
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -64,6 +65,7 @@ export function AppSettingsPanel({
   onBusyChange?: (busy: boolean) => void
 }) {
   const [desktopBusy, setDesktopBusy] = React.useState(false)
+  const [backgroundBusy, setBackgroundBusy] = React.useState(false)
   const [desktopDirty, setDesktopDirty] = React.useState(false)
   const [appSettings, setAppSettings] = React.useState<AppSettings | null>(null)
   const [logMaxDiskInput, setLogMaxDiskInput] = React.useState(
@@ -209,8 +211,8 @@ export function AppSettingsPanel({
   }, [logCapacityDirty, desktopDirty, onDirtyChange])
 
   React.useEffect(() => {
-    onBusyChange?.(busy || desktopBusy)
-  }, [busy, desktopBusy, onBusyChange])
+    onBusyChange?.(busy || desktopBusy || backgroundBusy)
+  }, [busy, desktopBusy, backgroundBusy, onBusyChange])
 
   return (
     <div className="byte-app-settings byte-settings-grid flex flex-col gap-4">
@@ -218,6 +220,7 @@ export function AppSettingsPanel({
         onDirtyChange={setDesktopDirty}
         onBusyChange={setDesktopBusy}
       />
+      <BackgroundSettings onBusyChange={setBackgroundBusy} />
       {loadError ? (
         <Alert variant="warning">
           <CircleAlert />

@@ -39,7 +39,12 @@
     "test:desktop:batch-compression": "node scripts/desktop-smoke.mjs --batch-compression-only",
     "test:desktop:improvements": "node scripts/desktop-smoke.mjs --improvements-only",
     "test:desktop:lifecycle": "node scripts/desktop-smoke.mjs --lifecycle-only --with-retries",
-    "test:desktop:archive-extensions": "node scripts/desktop-smoke.mjs --archive-extensions-only"
+    "test:desktop:archive-extensions": "node scripts/desktop-smoke.mjs --archive-extensions-only",
+    "test:desktop:checkpoints": "node scripts/desktop-smoke.mjs --checkpoints-only",
+    "test:desktop:additional-formats": "node scripts/desktop-smoke.mjs --additional-formats-only",
+    "test:desktop:background-settings": "node scripts/desktop-smoke.mjs --background-settings-only",
+    "test:desktop:duplicates": "node scripts/desktop-smoke.mjs --duplicates-only",
+    "test:desktop:preview-index": "node scripts/desktop-smoke.mjs --preview-index-only"
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",

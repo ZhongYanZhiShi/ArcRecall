@@ -206,26 +206,36 @@ async function setup(page) {
             volumeCount: 1,
             suggestedOutputDirectory: "C:/测试输出",
           }
-        if (command === "archive_preview")
+        if (
+          command === "archive_preview" ||
+          command === "archive_preview_query"
+        ) {
+          const entries = [
+            {
+              path: "中文目录/资料.txt",
+              size: 42,
+              directory: false,
+              encrypted: true,
+            },
+            {
+              path: "图片.png",
+              size: 10,
+              directory: false,
+              encrypted: false,
+            },
+          ].filter(
+            (entry) => !args.query?.text || entry.path.includes(args.query.text)
+          )
           return {
-            entries: [
-              {
-                path: "中文目录/资料.txt",
-                size: 42,
-                directory: false,
-                encrypted: true,
-              },
-              {
-                path: "图片.png",
-                size: 10,
-                directory: false,
-                encrypted: false,
-              },
-            ],
+            entries,
+            sessionId: "preview-session",
+            matchedCount: entries.length,
+            selectionError: null,
             totalEntries: 2,
             totalBytes: 52,
             truncated: false,
           }
+        }
         if (command === "recovery_status") return null
         if (command === "recovery_capabilities")
           return { gpuAvailable: false, cpuAvailable: true, methods: [] }
@@ -252,6 +262,9 @@ test("归档预览只读取目录并支持按路径筛选", async ({ page }) => 
   const dialog = page.getByRole("dialog", { name: "归档内容预览" })
   await expect(dialog.getByText("文件 · 中文目录/资料.txt")).toBeVisible()
   await dialog.getByRole("textbox", { name: "搜索归档内容" }).fill("资料")
+  await dialog
+    .getByRole("button", { name: "搜索全部条目", exact: true })
+    .click()
   await expect(dialog.getByText("文件 · 图片.png")).toHaveCount(0)
   const calls = await page.evaluate(() => window.workflowCalls)
   expect(

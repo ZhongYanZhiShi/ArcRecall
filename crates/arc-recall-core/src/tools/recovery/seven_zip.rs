@@ -10,9 +10,6 @@ use super::{
     path_for_display, process_failure, process_failure_detail, run_checked, timed_operation,
 };
 
-const MAX_EXTRACTED_ENTRY_COUNT: u64 = 100_000;
-const MAX_EXTRACTED_TOTAL_BYTES: u64 = 100 * 1024 * 1024 * 1024;
-const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 10_000;
 const SEVEN_ZIP_LIST_OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 // Both `t` and `x` decode archive contents. Verification must allow the same
 // long-running work as extraction; cancellation remains handled by the runner.
@@ -101,6 +98,9 @@ pub(super) fn archive_type_matches(format: ArchiveFormat, detected: &str) -> boo
     match format {
         ArchiveFormat::SevenZip => detected.eq_ignore_ascii_case("7z"),
         ArchiveFormat::Zip => detected.eq_ignore_ascii_case("zip"),
+        ArchiveFormat::Tar => detected.eq_ignore_ascii_case("tar"),
+        ArchiveFormat::Gzip => detected.eq_ignore_ascii_case("gzip"),
+        ArchiveFormat::Xz => detected.eq_ignore_ascii_case("xz"),
         ArchiveFormat::Rar3 | ArchiveFormat::Rar5 => detected
             .get(..3)
             .is_some_and(|value| value.eq_ignore_ascii_case("rar")),
@@ -146,7 +146,7 @@ pub(super) fn extract_with_password(
     ensure_not_cancelled(cancellation)?;
     let declared = timed_operation(RecoveryOperation::Preflight, report, |_| {
         if let Some(listing) = input.cached_listing.filter(|listing| listing.is_current()) {
-            check_extraction_budget(listing.budget, input.archive_bytes)?;
+            check_extraction_budget(listing.budget, input.archive_bytes, input.disk_budget)?;
             Ok(listing.budget)
         } else {
             validate_extraction_budget(
@@ -155,6 +155,7 @@ pub(super) fn extract_with_password(
                 password,
                 tools,
                 cancellation,
+                input.disk_budget,
             )
         }
     })?;
@@ -174,6 +175,7 @@ pub(super) fn extract_preflighted(
 ) -> Result<(), RecoveryError> {
     let job = input.job;
     let (remaining_bytes, remaining_entries) = input.disk_budget.remaining();
+    check_extraction_budget(declared, input.archive_bytes, input.disk_budget)?;
     super::disk_budget::check_free_space(&job.output_directory, declared.total_bytes)?;
     let baseline = super::disk_budget::directory_usage(
         &job.output_directory,
@@ -322,6 +324,7 @@ fn validate_extraction_budget(
     password: &str,
     tools: &RecoveryToolPaths,
     cancellation: &CancellationToken,
+    disk_budget: &super::TaskDiskBudget,
 ) -> Result<ArchiveExtractionBudget, RecoveryError> {
     let mut request = ProcessRequest::new(&tools.seven_zip);
     request.args = vec![
@@ -340,33 +343,23 @@ fn validate_extraction_budget(
         return Err(process_failure("7-Zip 安全预检", &output));
     }
     let budget = parse_seven_zip_extraction_budget(&output)?;
-    check_extraction_budget(budget, archive_bytes)?;
+    check_extraction_budget(budget, archive_bytes, disk_budget)?;
     Ok(budget)
 }
 
 pub(super) fn check_extraction_budget(
     budget: ArchiveExtractionBudget,
     archive_bytes: u64,
+    disk_budget: &super::TaskDiskBudget,
 ) -> Result<(), RecoveryError> {
-    let ratio_limit = archive_bytes
-        .max(1)
-        .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO);
-    let byte_limit = ratio_limit.min(MAX_EXTRACTED_TOTAL_BYTES);
-
-    if budget.entry_count > MAX_EXTRACTED_ENTRY_COUNT {
-        return Err(RecoveryError::Message(format!(
-            "归档包含 {} 个条目，超过 {} 个安全上限。",
-            budget.entry_count, MAX_EXTRACTED_ENTRY_COUNT
-        )));
-    }
-    if budget.total_bytes > byte_limit {
-        return Err(RecoveryError::Message(format!(
-            "归档声明展开后约 {} MiB，超过 {} MiB 安全上限。",
-            budget.total_bytes / (1024 * 1024),
-            byte_limit / (1024 * 1024)
-        )));
-    }
-    Ok(())
+    let (max_bytes, max_entries) = disk_budget.remaining();
+    super::disk_budget::check_extraction_limits(
+        max_bytes,
+        max_entries,
+        archive_bytes,
+        budget.total_bytes,
+        budget.entry_count,
+    )
 }
 
 pub(super) fn parse_seven_zip_extraction_budget(
@@ -382,6 +375,8 @@ pub(super) fn parse_seven_zip_extraction_budget(
     let mut saw_separator = false;
     let mut entry_count = 0u64;
     let mut total_bytes = 0u64;
+    let mut entry_has_name = false;
+    let mut entry_has_size = false;
     for line in output.stdout.lines() {
         let line = line.trim();
         if line == "----------" {
@@ -392,9 +387,19 @@ pub(super) fn parse_seven_zip_extraction_budget(
         if !inside_entries {
             continue;
         }
+        if line.is_empty() {
+            entry_has_name = false;
+            entry_has_size = false;
+            continue;
+        }
         if line.strip_prefix("Path = ").is_some() {
             entry_count = entry_count.saturating_add(1);
+            entry_has_name = true;
         } else if let Some(size) = line.strip_prefix("Size = ") {
+            if !entry_has_name && !entry_has_size {
+                entry_count = entry_count.saturating_add(1);
+            }
+            entry_has_size = true;
             let size = size.trim().parse::<u64>().map_err(|_| {
                 RecoveryError::Message("7-Zip 返回了无法解析的归档展开大小。".into())
             })?;
@@ -453,33 +458,62 @@ mod tests {
 
     #[test]
     fn expansion_ratio_uses_the_entire_physical_archive_size() {
+        let limits = super::super::TaskDiskBudget::default();
         let budget = ArchiveExtractionBudget {
             entry_count: 1,
             total_bytes: 20 * 1024 * 1024 * 1024,
         };
-        assert!(check_extraction_budget(budget, 100 * 1024 * 1024).is_ok());
-        assert!(check_extraction_budget(budget, 1024 * 1024).is_err());
+        assert!(check_extraction_budget(budget, 100 * 1024 * 1024, &limits).is_ok());
+        assert!(check_extraction_budget(budget, 1024 * 1024, &limits).is_err());
     }
 
     #[test]
     fn large_inputs_do_not_bypass_absolute_or_entry_limits() {
+        let limits = super::super::TaskDiskBudget::default();
         assert!(
             check_extraction_budget(
                 ArchiveExtractionBudget {
                     entry_count: 1,
-                    total_bytes: MAX_EXTRACTED_TOTAL_BYTES + 1,
+                    total_bytes: super::super::disk_budget::DEFAULT_TASK_MAX_BYTES + 1,
                 },
                 u64::MAX,
+                &limits,
             )
             .is_err()
         );
         assert!(
             check_extraction_budget(
                 ArchiveExtractionBudget {
-                    entry_count: MAX_EXTRACTED_ENTRY_COUNT + 1,
+                    entry_count: super::super::disk_budget::DEFAULT_TASK_MAX_ENTRIES + 1,
                     total_bytes: 1,
                 },
                 u64::MAX,
+                &limits,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn configured_and_remaining_budgets_apply_to_cached_and_selected_entries() {
+        let declared = ArchiveExtractionBudget {
+            total_bytes: 101 * 1024 * 1024 * 1024,
+            entry_count: 100_001,
+        };
+        let limits = super::super::TaskDiskBudget::new(200 * 1024 * 1024 * 1024, 200_000);
+        assert!(check_extraction_budget(declared, 1024 * 1024 * 1024, &limits).is_ok());
+        assert!(check_extraction_budget(declared, 1024, &limits).is_err());
+        limits.consume(100 * 1024 * 1024 * 1024, 100_000).unwrap();
+        assert!(check_extraction_budget(declared, u64::MAX, &limits).is_err());
+        let small = super::super::TaskDiskBudget::new(1024, 1);
+        assert!(
+            check_extraction_budget(
+                ArchiveExtractionBudget {
+                    total_bytes: 2,
+                    entry_count: 2
+                },
+                1024,
+                &small
             )
             .is_err()
         );

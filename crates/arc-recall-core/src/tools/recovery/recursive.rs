@@ -521,6 +521,14 @@ fn run_recursive_recovery(
                 dictionary_path: job.dictionary_path.clone(),
                 dictionary_count: job.dictionary_count,
                 known_password: nested.inherited_password.clone(),
+                checkpoint: job.checkpoint.as_ref().map(|options| {
+                    super::RecoveryCheckpointOptions {
+                        recursive: options.recursive,
+                        directory: options.directory.clone(),
+                        resume_id: None,
+                        output_directory: Some(nested_output.clone()),
+                    }
+                }),
                 work_directory: job
                     .work_directory
                     .join(format!("nested-{}", state.discovered_nested_archives)),
@@ -922,8 +930,8 @@ fn find_new_or_changed_archives(
         });
     }
     let mut archives = Vec::with_capacity(max_archives.min(16));
-    let mut zip_archives = HashSet::new();
-    let mut zip_members = HashSet::new();
+    let mut named_archives = HashSet::new();
+    let mut named_members = HashSet::new();
     let mut scanned_files = 0u64;
     let mut last_reported = 0u64;
     let mut last_report_at = Instant::now();
@@ -937,28 +945,28 @@ fn find_new_or_changed_archives(
                 }
             };
             scanned_files = scanned_files.saturating_add(1);
-            if !zip_members.contains(&path)
+            if !named_members.contains(&path)
                 && let Some(current) = capture_file_state(&path)
                 && before
                     .get(&path)
                     .is_none_or(|previous| current.has_changed_since(previous))
             {
-                match super::archive::resolve_zip_archive_paths(&path) {
+                match super::archive::resolve_named_archive_paths(&path) {
                     Ok(Some((primary, members))) => {
                         // Cache only members of a successfully validated set, for
                         // this scan. Keep ReadDir's parent spelling (canonical
                         // Windows paths may otherwise have a different prefix).
                         let parent = path.parent().unwrap_or_else(|| Path::new("."));
-                        zip_members.extend(
+                        named_members.extend(
                             members.iter().filter_map(|member| {
                                 member.file_name().map(|name| parent.join(name))
                             }),
                         );
-                        if !excluded.contains(&primary) && zip_archives.insert(primary.clone()) {
+                        if !excluded.contains(&primary) && named_archives.insert(primary.clone()) {
                             archives.push(primary);
                         }
                     }
-                    Ok(None)
+                    Ok(None) | Err(_)
                         if !excluded.contains(&path)
                             && detect_nested_archive_format(&path).is_ok() =>
                     {

@@ -2,7 +2,6 @@ use crate::AppState;
 use arc_recall_core::{
     DictionaryCandidateQuery, DictionaryListResult,
     task_records::{TaskOperation, TaskRecord, TaskRecordStore},
-    tools::{ArchivePreview, preview_archive},
 };
 use std::sync::Arc;
 use tauri::State;
@@ -21,6 +20,14 @@ pub(crate) async fn archive_action_run(
         "已有归档操作正在运行，请先等待完成或取消。",
     )?;
     crate::ensure_no_active_archive_task(&state)?;
+    let limits = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .load()
+        .map_err(|e| e.to_string())?
+        .recovery
+        .extraction_limits;
     let cancellation = lease.cancellation.clone();
     let mut record = TaskRecord {
         task_id: format!("action-{}-{}", crate::current_time_ms(), id),
@@ -48,11 +55,12 @@ pub(crate) async fn archive_action_run(
         let worker_lease = Arc::clone(&lease);
         tauri::async_runtime::spawn_blocking(move || {
             let _lease = worker_lease;
-            arc_recall_core::tools::run_archive_action(
+            arc_recall_core::tools::run_archive_action_with_limits(
                 &request,
                 &seven_zip,
                 workspace.path(),
                 &_lease.cancellation,
+                &limits,
             )
         })
         .await
@@ -196,27 +204,6 @@ pub(crate) async fn dictionary_group_list(
             .map_err(|e| e.to_string())?
             .list_group(&name, &query)
             .map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub(crate) async fn archive_preview(
-    state: State<'_, AppState>,
-    path: String,
-    password: Option<String>,
-) -> Result<ArchivePreview, String> {
-    let lease = state.lifecycle.begin()?;
-    let seven_zip = crate::engine_commands::require_seven_zip(&state).await?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let _lease = lease;
-        preview_archive(
-            std::path::Path::new(&path),
-            password.as_deref(),
-            &seven_zip,
-            &_lease.cancellation,
-        )
     })
     .await
     .map_err(|e| e.to_string())?

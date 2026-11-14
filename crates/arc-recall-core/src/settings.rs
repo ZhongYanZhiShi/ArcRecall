@@ -16,6 +16,7 @@ const LEGACY_AI_RENAME_PROMPT: &str = "在保留原意的前提下，将用户�
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum SettingsUpdate {
+    Background(BackgroundSettings),
     AutoUpdate(bool),
     ExtractionLimits(ExtractionLimits),
     LogLevel(AppLogLevel),
@@ -25,6 +26,13 @@ pub enum SettingsUpdate {
     RemoveEmptyDirectories(bool),
     FlattenOutputDirectories(bool),
     CompressionNaming(CompressionNamingSettings),
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BackgroundSettings {
+    pub low_load: bool,
+    pub prevent_sleep: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +316,8 @@ impl AiSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub background: BackgroundSettings,
     /// Enable scheduled checks and signed update downloads.
     #[serde(default = "default_auto_update")]
     pub auto_update: bool,
@@ -328,6 +338,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            background: BackgroundSettings::default(),
             version: CURRENT_SETTINGS_VERSION,
             auto_update: default_auto_update(),
             engine: EngineSettings::default(),
@@ -386,6 +397,7 @@ impl SettingsStore {
     pub fn update_preferences(&self, update: SettingsUpdate) -> Result<AppSettings, SettingsError> {
         let mut settings = self.load()?;
         match update {
+            SettingsUpdate::Background(value) => settings.background = value,
             SettingsUpdate::ExtractionLimits(value) => {
                 if !value.validate() {
                     return Err(SettingsError::InvalidExtractionLimits);

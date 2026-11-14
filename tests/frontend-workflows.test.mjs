@@ -14,6 +14,111 @@ const settle = async () => {
   for (let i = 0; i < 8; i += 1) await Promise.resolve()
 }
 
+test("断点继续防止重复启动，失败保留列表且删除需明确确认", async () => {
+  const pending = deferred()
+  let starts = 0
+  let deletes = 0
+  const item = {
+    id: "resume-test",
+    archivePath: "C:/归档.dll",
+    outputDirectory: "C:/输出",
+    engine: "7-Zip CPU",
+    candidateCount: 20,
+    completedCandidates: 4,
+    busy: false,
+    error: null,
+  }
+  const harness = sourceHarness({
+    "@/lib/recovery": {
+      listRecoveryCheckpoints: async () => [item],
+      deleteRecoveryCheckpoint: async () => {
+        deletes += 1
+      },
+    },
+  })
+  const { RecoveryCheckpoints } = harness.load(
+    "src/components/home/recovery-checkpoints.tsx"
+  )
+  const render = () =>
+    harness.render(RecoveryCheckpoints, {
+      disabled: false,
+      onResume: async () => {
+        starts += 1
+        await pending.promise
+        throw new Error("源文件内容已经改变")
+      },
+    })
+  button(render(), "继续密码恢复").props.onClick()
+  await settle()
+  const start = button(render(), "继续恢复").props.onClick
+  start()
+  start()
+  await settle()
+  assert.equal(starts, 1)
+  assert.equal(button(render(), "继续恢复").props.disabled, true)
+  pending.resolve()
+  await settle()
+  assert.match(JSON.stringify(render()), /源文件内容已经改变/)
+  assert.equal(find(render(), (node) => node.type === "Sheet").props.open, true)
+  button(render(), "删除断点").props.onClick()
+  assert.equal(deletes, 0)
+  button(render(), "确认删除断点").props.onClick()
+  await settle()
+  assert.equal(deletes, 1)
+  assert.match(JSON.stringify(render()), /没有可继续的密码恢复任务/)
+  harness.hide()
+})
+
+test("后台设置等待实际保存，失败保留旧值且隐藏后停止轮询", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  const pending = deferred()
+  let calls = 0
+  let polls = 0
+  const harness = sourceHarness({
+    "@/lib/settings": {
+      getSettings: async () => ({
+        background: { lowLoad: false, preventSleep: false },
+      }),
+      getBackgroundStatus: async () => {
+        polls += 1
+        return { supported: true, activeTasks: 0, sleepRequestActive: false }
+      },
+      updateSettings: async ({ value }) => {
+        calls += 1
+        await pending.promise
+        if (calls === 1) throw new Error("设置保存失败")
+        return { background: value }
+      },
+    },
+  })
+  t.after(() => harness.hide())
+  const { BackgroundSettings } = harness.load(
+    "src/components/home/background-settings.tsx"
+  )
+  const render = () => harness.render(BackgroundSettings, {})
+  const mode = () => find(render(), (node) => node.type === "ToggleGroup")
+  assert.equal(mode().props.disabled, true)
+  await settle()
+  assert.equal(mode().props.disabled, false)
+  mode().props.onValueChange(["low"])
+  mode().props.onValueChange(["low"])
+  assert.equal(calls, 1)
+  assert.deepEqual(mode().props.value, ["standard"])
+  assert.equal(mode().props.disabled, true)
+  pending.resolve()
+  await settle()
+  assert.deepEqual(mode().props.value, ["standard"])
+  assert.ok(find(render(), (node) => node.props?.role === "alert"))
+  mode().props.onValueChange(["low"])
+  await settle()
+  assert.deepEqual(mode().props.value, ["low"])
+  harness.hide()
+  const previous = polls
+  t.mock.timers.tick(5000)
+  await settle()
+  assert.equal(polls, previous)
+})
+
 test("字典导入会话覆盖编码预检和所有批次，失败或取消均释放会话", async () => {
   const previousWindow = globalThis.window
   globalThis.window = { __TAURI_INTERNALS__: {} }
@@ -2416,12 +2521,16 @@ test("归档预览切页后完成或失败均解除忙碌，并可重新读取",
     let reads = 0
     const result = {
       entries: [],
+      sessionId: "preview-test",
+      matchedCount: 0,
+      selectionError: null,
       totalEntries: 0,
       totalBytes: 0,
       truncated: false,
     }
     const harness = sourceHarness({
       "@/lib/workflows": {
+        closeArchivePreview: async () => {},
         previewArchive: () =>
           ++reads === 1 ? pending : Promise.resolve(result),
       },
@@ -2448,6 +2557,126 @@ test("归档预览切页后完成或失败均解除忙碌，并可重新读取",
     assert.equal(button(render(), "重新读取").props.disabled, false)
     harness.hide()
   }
+})
+
+test("完整目录按后端查询分页，筛选全选覆盖当前页之外并保留跨页选择", async () => {
+  const calls = []
+  const base = {
+    sessionId: "preview-index",
+    totalEntries: 6000,
+    totalBytes: 6000,
+    matchedCount: 6000,
+    truncated: false,
+    selectionError: null,
+  }
+  const entry = (path) => ({
+    path,
+    size: 1,
+    directory: false,
+    encrypted: false,
+  })
+  const harness = sourceHarness({
+    "@/lib/workflows": {
+      previewArchive: async () => ({ ...base, entries: [entry("首页.txt")] }),
+      closeArchivePreview: async () => {},
+      queryArchivePreview: async (id, query) => {
+        calls.push({ id, query })
+        return { ...base, entries: [entry("后页.txt")] }
+      },
+      selectArchivePreviewMatches: async (id, query) => {
+        calls.push({ id, query, select: true })
+        return ["首页.txt", "后页.txt", "末页.txt"]
+      },
+    },
+  })
+  const { ArchivePreviewButton } = harness.load(
+    "src/components/home/archive-preview.tsx"
+  )
+  const render = () =>
+    harness.render(ArchivePreviewButton, {
+      path: "C:/大型归档.zip",
+      password: "",
+      disabled: false,
+    })
+  button(render(), "预览内容").props.onClick()
+  await settle()
+  find(render(), (node) => node.type === "Checkbox").props.onCheckedChange(true)
+  button(render(), "下一页").props.onClick()
+  await settle()
+  assert.equal(calls[0].query.skip, 100)
+  assert.equal(
+    button(render(), "提取所选（").props.children.join(""),
+    "提取所选（1）"
+  )
+  assert.equal(button(render(), "提取所选（").props.disabled, false)
+  find(
+    render(),
+    (node) => node.props?.["aria-label"] === "搜索归档内容"
+  ).props.onChange({ target: { value: "未应用的草稿" } })
+  button(render(), "选择筛选结果").props.onClick()
+  await settle()
+  assert.equal(calls.at(-1).query.text, "")
+  assert.equal(
+    button(render(), "提取所选（").props.children.join(""),
+    "提取所选（3）"
+  )
+  assert.equal(button(render(), "提取所选（").props.disabled, false)
+  button(render(), "搜索全部条目").props.onClick()
+  await settle()
+  assert.equal(calls.at(-1).query.text, "未应用的草稿")
+  assert.equal(calls.at(-1).query.skip, 0)
+  harness.hide()
+})
+
+test("重复检查固定输入快照并防止并发，只有明确点击才移除队列项", async () => {
+  const pending = deferred()
+  const requests = []
+  const removals = []
+  const busy = []
+  const paths = ["C:/归档.zip"]
+  const harness = sourceHarness({
+    "@/lib/archive-duplicates": {
+      checkArchiveDuplicates: (id, paths) => {
+        requests.push({ id, paths })
+        return pending.promise
+      },
+      cancelDuplicateCheck: async () => {},
+    },
+  })
+  const { ArchiveDuplicates } = harness.load(
+    "src/components/home/archive-duplicates.tsx"
+  )
+  const render = () =>
+    harness.render(ArchiveDuplicates, {
+      paths,
+      disabled: false,
+      onBusyChange: (value) => busy.push(value),
+      onRemove: (path) => removals.push(path),
+    })
+  button(render(), "检查重复归档").props.onClick()
+  button(render(), "检查重复归档").props.onClick()
+  paths.push("C:/后来加入.zip")
+  assert.deepEqual(requests[0].paths, ["C:/归档.zip"])
+  assert.equal(requests.length, 1)
+  pending.resolve({
+    cancelled: false,
+    items: [
+      {
+        path: "C:/归档.zip",
+        sameAs: "C:/已有归档.zip",
+        previous: null,
+        outputAvailable: false,
+        error: null,
+      },
+    ],
+  })
+  await settle()
+  assert.deepEqual(busy, [true, false])
+  assert.deepEqual(removals, [])
+  button(render(), "从队列移除此项").props.onClick()
+  assert.deepEqual(removals, ["C:/归档.zip"])
+  assert.equal(button(render(), "已从队列移除").props.disabled, true)
+  harness.hide()
 })
 
 test("重新探测会同步恢复后的解压设置，普通切页保留输入", async () => {

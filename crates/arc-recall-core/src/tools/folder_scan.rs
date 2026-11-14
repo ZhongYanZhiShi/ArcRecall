@@ -159,8 +159,10 @@ pub fn scan_archive_folder(
                         .and_then(|e| e.to_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    if matches!(extension.as_str(), "zip" | "7z" | "rar" | "lz4")
-                        || extension.len() == 3 && extension.bytes().all(|b| b.is_ascii_digit())
+                    if matches!(
+                        extension.as_str(),
+                        "zip" | "7z" | "rar" | "lz4" | "tar" | "gz" | "gzip" | "xz" | "tgz" | "txz"
+                    ) || extension.len() == 3 && extension.bytes().all(|b| b.is_ascii_digit())
                     {
                         warn(&mut result, &path, error.to_string());
                     }

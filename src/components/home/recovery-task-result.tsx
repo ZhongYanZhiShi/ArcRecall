@@ -379,7 +379,7 @@ function taskRecoveryHint(task: RecoveryTaskStatus): string | null {
   }
   if (task.phase === "failed") {
     if (isArchiveContainerFailure(task)) {
-      return "无法读取归档。请确认文件完整且包含有效的 7z、ZIP 或 RAR 数据。"
+      return "无法读取归档。请确认文件完整且包含有效的 7z、ZIP、RAR、TAR、GZIP 或 XZ 数据。"
     }
     return "查看详细过程，检查输出选项或引擎后重试。"
   }

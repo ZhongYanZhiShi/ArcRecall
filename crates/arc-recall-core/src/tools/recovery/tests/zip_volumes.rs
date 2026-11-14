@@ -386,6 +386,7 @@ fn zip_volumes_recursive_scan_schedules_one_archive_per_set() {
         dictionary_path: dir.path().join("unused"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("work"),
     };
     let result = recover_and_extract_recursive_lazy(
@@ -430,7 +431,12 @@ fn zip_volumes_standalone_zip_ignores_stale_parts_and_extensions_are_not_proof()
     assert!(analyze_archive(dir.path().join("fake.zip")).is_err());
     fs::write(dir.path().join("fake.z01"), b"not an archive").unwrap();
     assert!(analyze_archive(dir.path().join("fake.z01")).is_err());
-    fs::write(dir.path().join("renamed.z01"), RAR5_SIGNATURE).unwrap();
+    // A valid standalone RAR header wins over the misleading ZIP-part suffix.
+    fs::write(
+        dir.path().join("renamed.z01"),
+        include_bytes!("../../../../tests/fixtures/rar/rar5-p0-password.rar"),
+    )
+    .unwrap();
     assert_eq!(
         analyze_archive(dir.path().join("renamed.z01"))
             .unwrap()
@@ -510,6 +516,7 @@ fn zip_volumes_encrypted_numbered_and_spanned_recover_with_real_seven_zip() {
                 dictionary_path: dictionary_path.clone(),
                 dictionary_count: 2,
                 known_password: known.then(|| password.into()),
+                checkpoint: None,
                 work_directory: dir.path().join(format!("work-{numbered}-{known}")),
             };
             let mut updates = Vec::new();
@@ -556,6 +563,7 @@ fn zip_volumes_extract_from_every_disk_with_real_seven_zip() {
             dictionary_path: dir.path().join("unused"),
             dictionary_count: 0,
             known_password: None,
+            checkpoint: None,
             work_directory: dir.path().join(format!("work-{index}")),
         };
         let result = recover_and_extract_lazy(

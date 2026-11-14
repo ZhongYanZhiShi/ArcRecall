@@ -173,6 +173,7 @@ pub(crate) struct RecoveryTaskStatus {
     pub(super) output_directory: String,
     pub(super) compute_mode: RecoveryComputeMode,
     pub(super) recursive_enabled: bool,
+    pub(super) recursive_max_depth: u32,
     pub(super) recursive_depth: u32,
     pub(super) current_archive_path: Option<String>,
     pub(super) current_archive_format_label: Option<String>,
@@ -292,16 +293,22 @@ impl Drop for RecoveryTaskCompletionGuard {
             }
         }
         if let Some(path) = &self.record_path {
-            let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
+            let record = self
+                .status
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record();
             let result =
                 arc_recall_core::task_records::TaskRecordStore::open(path).and_then(|store| {
                     store.save_for_session(
-                        &status.record(),
+                        &record,
                         self.work_directory.parent().unwrap_or(&self.work_directory),
                     )
                 });
             if result.is_err() {
-                status
+                self.status
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
                     .message
                     .push_str(" 任务记录保存失败，请保留当前结果。");
             }
@@ -465,9 +472,10 @@ pub(super) fn recovery_failure_kind(error: &RecoveryError) -> RecoveryFailureKin
         RecoveryError::NotFound(_) => RecoveryFailureKind::NotFound,
         RecoveryError::Io(_) => RecoveryFailureKind::Io,
         RecoveryError::Process(_) | RecoveryError::ProcessStart(_) => RecoveryFailureKind::Process,
-        RecoveryError::BudgetExceeded(_) | RecoveryError::Cancelled | RecoveryError::Message(_) => {
-            RecoveryFailureKind::Other
-        }
+        RecoveryError::BudgetExceeded(_)
+        | RecoveryError::Cancelled
+        | RecoveryError::Message(_)
+        | RecoveryError::Checkpoint(_) => RecoveryFailureKind::Other,
     }
 }
 
@@ -544,6 +552,7 @@ mod tests {
             output_directory: "output".into(),
             compute_mode: RecoveryComputeMode::GpuPreferred,
             recursive_enabled: true,
+            recursive_max_depth: 5,
             recursive_depth: 0,
             current_archive_path: Some("archive.7z".into()),
             current_archive_format_label: Some("7z".into()),
@@ -623,6 +632,62 @@ mod tests {
                 "status polling must remain available during disk I/O"
             );
         });
+    }
+
+    #[test]
+    fn final_record_persistence_does_not_hold_status_lock_while_sqlite_is_busy() {
+        use arc_recall_core::task_records::TaskRecordStore;
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("records.db");
+        TaskRecordStore::open(&database).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let status = Arc::new(Mutex::new(test_recovery_status()));
+        let worker_status = Arc::clone(&status);
+        let work = directory.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker_database = database.clone();
+        let worker = std::thread::spawn(move || {
+            let guard = RecoveryTaskCompletionGuard::new(worker_status, work)
+                .with_record_path(worker_database);
+            started_tx.send(()).unwrap();
+            drop(guard);
+            done_tx.send(()).unwrap();
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let blocked = done_rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err();
+        let readable = status.try_lock().is_ok();
+        connection.execute_batch("ROLLBACK").unwrap();
+        worker.join().unwrap();
+        assert!(
+            blocked,
+            "the database write should wait for the exclusive transaction"
+        );
+        assert!(readable, "status polling must not wait for the database");
+        assert_eq!(
+            TaskRecordStore::open(&database)
+                .unwrap()
+                .list_filtered(0, false, None)
+                .unwrap()[0]
+                .state,
+            "failed"
+        );
+
+        // Failure still reaches the visible status after releasing the lock.
+        drop(
+            RecoveryTaskCompletionGuard::new(
+                Arc::clone(&status),
+                directory.path().join("other-work"),
+            )
+            .with_record_path(directory.path().to_path_buf()),
+        );
+        assert!(status.lock().unwrap().message.contains("任务记录保存失败"));
     }
 
     #[test]

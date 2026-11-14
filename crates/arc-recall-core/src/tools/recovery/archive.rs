@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use super::super::runner::CancellationToken;
 use super::{ArchiveAnalysis, ArchiveFormat, RecoveryError, ensure_not_cancelled};
 
+mod rar_volumes;
 mod zip_volumes;
 
 pub(super) const SEVEN_ZIP_SIGNATURE: &[u8] = b"\x37\x7a\xbc\xaf\x27\x1c";
@@ -17,7 +18,7 @@ pub(super) const RAR5_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
 pub(super) const ZIP_SIGNATURES: [&[u8]; 3] = [b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"];
 const LZ4_FRAME_SIGNATURE: &[u8] = b"\x04\x22\x4d\x18";
 const SIGNATURE_SCAN_LIMIT: u64 = 4 * 1024 * 1024;
-const HEADER_PROBE_LIMIT: usize = 16;
+const HEADER_PROBE_LIMIT: usize = 512;
 const DOS_HEADER_PROBE_LIMIT: usize = 64;
 const PE_SECTION_HEADER_SIZE: u64 = 40;
 const PE_MAX_SECTION_COUNT: u16 = 96;
@@ -37,6 +38,8 @@ pub fn analyze_archive(path: impl AsRef<Path>) -> Result<ArchiveAnalysis, Recove
     let absolute = path.canonicalize()?;
     let (absolute, format, volume_paths) = if let Some(zip) = zip_volumes::resolve(&absolute)? {
         (zip.primary, ArchiveFormat::Zip, zip.paths)
+    } else if let Some(rar) = rar_volumes::resolve(&absolute)? {
+        (rar.primary, rar.format, rar.paths)
     } else {
         let format = detect_archive_format(&absolute)?;
         let volumes = resolve_archive_volumes(&absolute, format)?;
@@ -80,10 +83,34 @@ pub(super) fn resolve_zip_archive_paths(
     Ok(zip_volumes::resolve(path)?.map(|zip| (zip.primary, zip.paths)))
 }
 
+pub(super) fn resolve_named_archive_paths(
+    path: &Path,
+) -> Result<Option<(PathBuf, Vec<PathBuf>)>, RecoveryError> {
+    if let Some(zip) = resolve_zip_archive_paths(path)? {
+        return Ok(Some(zip));
+    }
+    Ok(rar_volumes::resolve(path)?.map(|rar| (rar.primary, rar.paths)))
+}
+
 pub fn fingerprint_file_sha256(path: impl AsRef<Path>) -> Result<String, RecoveryError> {
+    fingerprint_file_sha256_inner(path.as_ref(), None)
+}
+
+pub(super) fn fingerprint_file_sha256_with_cancellation(
+    path: &Path,
+    cancellation: &CancellationToken,
+) -> Result<String, RecoveryError> {
+    super::ensure_not_cancelled(cancellation)?;
+    fingerprint_file_sha256_inner(path, Some(cancellation))
+}
+
+fn fingerprint_file_sha256_inner(
+    path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<String, RecoveryError> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; FINGERPRINT_READ_BUFFER_SIZE];
-    update_sha256_from_file(&mut hasher, path.as_ref(), &mut buffer, None)?;
+    update_sha256_from_file(&mut hasher, path, &mut buffer, cancellation)?;
     Ok(hex::encode(hasher.finalize()))
 }
 
@@ -606,7 +633,26 @@ fn is_spanned_zip(analysis: &ArchiveAnalysis) -> bool {
 }
 
 pub(super) fn split_volume_name(analysis: &ArchiveAnalysis, index: usize) -> String {
-    if is_spanned_zip(analysis) {
+    if matches!(analysis.format, ArchiveFormat::Rar3 | ArchiveFormat::Rar5) {
+        let old_naming = analysis
+            .volume_paths
+            .get(1)
+            .and_then(|p| p.extension())
+            .is_some_and(|s| s.eq_ignore_ascii_case("r00"));
+        if old_naming {
+            if index == 0 {
+                "archive.rar".into()
+            } else {
+                format!(
+                    "archive.{}{:02}",
+                    char::from(b'r' + ((index - 1) / 100) as u8),
+                    (index - 1) % 100
+                )
+            }
+        } else {
+            format!("archive.part{:04}.rar", index + 1)
+        }
+    } else if is_spanned_zip(analysis) {
         if index + 1 == analysis.volume_paths.len() {
             "archive.zip".into()
         } else {
@@ -714,14 +760,14 @@ pub(super) fn detect_nested_archive_format(path: &Path) -> Result<ArchiveFormat,
     }
     let mut file = fs::File::open(path)?;
     let metadata = file.metadata()?;
-    let mut prefix = [0u8; DOS_HEADER_PROBE_LIMIT];
+    let mut prefix = [0u8; HEADER_PROBE_LIMIT];
     let prefix_length = file.read(&mut prefix)?;
     let prefix = &prefix[..prefix_length];
 
     if prefix.starts_with(LZ4_FRAME_SIGNATURE) {
         return detect_lz4_inner_format(path, file);
     }
-    if let Some(format) = detect_format_at_offset(prefix) {
+    if let Some(format) = detect_header_format(prefix) {
         return Ok(format);
     }
 
@@ -788,7 +834,7 @@ fn detect_lz4_inner_format(
     let header_length = decoder
         .read(&mut header)
         .map_err(|error| lz4_decode_error(path, error))?;
-    detect_format_at_offset(&header[..header_length]).ok_or(RecoveryError::UnsupportedFormat)
+    detect_header_format(&header[..header_length]).ok_or(RecoveryError::UnsupportedFormat)
 }
 
 fn pe_overlay_offset(file: &mut fs::File, file_size: u64) -> Option<u64> {
@@ -836,9 +882,51 @@ fn pe_overlay_offset(file: &mut fs::File, file_size: u64) -> Option<u64> {
 
 fn detect_format_in_buffer(buffer: &[u8], require_start: bool) -> Option<ArchiveFormat> {
     if require_start {
-        return detect_format_at_offset(buffer);
+        return detect_header_format(buffer);
     }
     (0..buffer.len()).find_map(|index| detect_format_at_offset(&buffer[index..]))
+}
+
+// Stream wrappers and TAR must start at the file boundary. Scanning arbitrary
+// document bytes for their short signatures creates false nested candidates.
+fn detect_header_format(buffer: &[u8]) -> Option<ArchiveFormat> {
+    if buffer.len() >= 10 && buffer.starts_with(b"\x1f\x8b\x08") && buffer[3] & 0xe0 == 0 {
+        return Some(ArchiveFormat::Gzip);
+    }
+    if buffer.starts_with(b"\xfd7zXZ\0") {
+        return Some(ArchiveFormat::Xz);
+    }
+    if valid_tar_header(buffer) {
+        return Some(ArchiveFormat::Tar);
+    }
+    detect_format_at_offset(buffer)
+}
+
+fn valid_tar_header(buffer: &[u8]) -> bool {
+    let Some(header) = buffer.get(..512) else {
+        return false;
+    };
+    if header[0] == 0 {
+        return false;
+    }
+    let Ok(checksum) = std::str::from_utf8(&header[148..156]) else {
+        return false;
+    };
+    let Ok(expected) = u32::from_str_radix(checksum.trim_matches([' ', '\0']), 8) else {
+        return false;
+    };
+    let mut unsigned = 0u32;
+    let mut signed = 0i32;
+    for (index, byte) in header.iter().enumerate() {
+        let value = if (148..156).contains(&index) {
+            b' '
+        } else {
+            *byte
+        };
+        unsigned += u32::from(value);
+        signed += i32::from(value as i8);
+    }
+    expected == unsigned || i64::from(expected) == i64::from(signed)
 }
 
 fn detect_format_at_offset(buffer: &[u8]) -> Option<ArchiveFormat> {
@@ -921,7 +1009,7 @@ pub(super) fn materialize_lz4_archive(
         let mut normalized = fs::File::open(&partial_path)?;
         let mut header = [0u8; HEADER_PROBE_LIMIT];
         let header_length = normalized.read(&mut header)?;
-        let decoded_format = detect_format_at_offset(&header[..header_length])
+        let decoded_format = detect_header_format(&header[..header_length])
             .ok_or(RecoveryError::UnsupportedFormat)?;
         if decoded_format != format {
             return Err(RecoveryError::Message(format!(

@@ -1,5 +1,11 @@
 mod archive_diagnostics;
+mod duplicate_commands;
+use duplicate_commands::*;
+mod archive_preview_commands;
+use archive_preview_commands::*;
 mod background;
+mod checkpoint_commands;
+mod power;
 use archive_diagnostics::*;
 mod compression_journal;
 use compression_journal::*;
@@ -91,6 +97,8 @@ use update_commands::{
 const MIB_BYTES: u64 = 1024 * 1024;
 
 struct AppState {
+    duplicate_check: Arc<Mutex<Option<(String, arc_recall_core::CancellationToken)>>>,
+    preview_sessions: Arc<PreviewSessions>,
     queue_journal: Arc<Mutex<QueueJournal>>,
     paths: AppPaths,
     resource_dir: PathBuf,
@@ -442,6 +450,9 @@ pub fn run() {
                 .map_err(|e| format!("open settings store: {e}"))?;
             arc_recall_core::backup::rollback_pending(&paths, &dictionary, &settings)?;
             let loaded_settings = settings.load().map_err(|e| format!("load settings: {e}"))?;
+            let lifecycle = Arc::new(TaskLifecycle::default());
+            lifecycle.configure_sleep(loaded_settings.background.prevent_sleep)?;
+            arc_recall_core::tools::set_low_load(loaded_settings.background.low_load);
             let logger =
                 Arc::new(LogStore::new(&paths.logs).map_err(|e| format!("open log store: {e}"))?);
             apply_logging_settings(&logger, &loaded_settings.logging)
@@ -485,6 +496,8 @@ pub fn run() {
                 ],
             );
             app.manage(AppState {
+                duplicate_check: Arc::new(Mutex::new(None)),
+                preview_sessions: Arc::new(PreviewSessions::default()),
                 queue_journal: Arc::new(Mutex::new(QueueJournal::new(
                     paths.root.join("recovery-queue.json"),
                 ))),
@@ -502,7 +515,7 @@ pub fn run() {
                 archive_task_starting: AtomicBool::new(false),
                 archive_action: Mutex::new(None),
                 batch_check: Arc::new(Mutex::new(None)),
-                lifecycle: Arc::new(TaskLifecycle::default()),
+                lifecycle,
                 recovery_session,
                 exit_ready: AtomicBool::new(false),
                 seven_zip_cache: Arc::new(Mutex::new(None)),
@@ -515,7 +528,10 @@ pub fn run() {
             background::notify_task_finished,
             background::background_show,
             background::background_exit,
+            background::background_status,
             archive_volume_diagnostics,
+            archive_duplicates_check,
+            archive_duplicates_cancel,
             archive_space_preflight,
             compression_queue_load,
             compression_queue_save,
@@ -536,6 +552,9 @@ pub fn run() {
             dictionary_group_delete,
             dictionary_group_list,
             archive_preview,
+            archive_preview_query,
+            archive_preview_matches,
+            archive_preview_close,
             archive_action_run,
             archive_action_cancel,
             archive_batch_check_run,
@@ -609,6 +628,8 @@ pub fn run() {
             compression_status,
             compression_cancel,
             recovery_start,
+            checkpoint_commands::recovery_checkpoints,
+            checkpoint_commands::recovery_checkpoint_delete,
             recovery_status,
             recovery_cancel,
             open_output_directory,

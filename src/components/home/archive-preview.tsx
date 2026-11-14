@@ -4,6 +4,7 @@ import * as React from "react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
+import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { pickOutputDirectory, openOutputDirectory } from "@/lib/recovery"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
@@ -13,7 +14,14 @@ import {
   SheetTitle,
   SheetDescription,
 } from "@/components/ui/sheet"
-import { previewArchive, type ArchivePreview } from "@/lib/workflows"
+import {
+  previewArchive,
+  queryArchivePreview,
+  selectArchivePreviewMatches,
+  closeArchivePreview,
+  type ArchivePreview,
+  type ArchivePreviewQuery,
+} from "@/lib/workflows"
 import {
   runArchiveAction,
   cancelArchiveAction,
@@ -34,12 +42,21 @@ export function ArchivePreviewButton({
   const [error, setError] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [search, setSearch] = React.useState("")
+  const [kind, setKind] = React.useState<ArchivePreviewQuery["kind"]>("all")
+  const [extension, setExtension] = React.useState("")
+  const [applied, setApplied] = React.useState<ArchivePreviewQuery>({
+    text: "",
+    kind: "all",
+    extension: "",
+    skip: 0,
+  })
   const [page, setPage] = React.useState(0)
   const [selected, setSelected] = React.useState<Set<string>>(new Set())
   const [action, setAction] = React.useState<"check" | "extract" | null>(null)
   const [outcome, setOutcome] = React.useState<ArchiveActionResult | null>(null)
   const [cancelling, setCancelling] = React.useState(false)
   const actionId = React.useRef<string | null>(null)
+  const previewId = React.useRef<string | null>(null)
   const working = React.useRef(false)
   async function load() {
     if (working.current) return
@@ -51,12 +68,53 @@ export function ArchivePreviewButton({
     setSelected(new Set())
     setOutcome(null)
     setSearch("")
+    setKind("all")
+    setExtension("")
     setPage(0)
     try {
-      const next = await previewArchive(path, password)
+      if (previewId.current) await closeArchivePreview(previewId.current)
+      const id = crypto.randomUUID()
+      previewId.current = id
+      const next = await previewArchive(path, password, id)
       // Activity preserves this archive's state while hidden. Its in-flight
       // request must settle that state too; working prevents overlapping loads.
       setResult(next)
+      setApplied({ text: "", kind: "all", extension: "", skip: 0 })
+    } catch (reason) {
+      setError(String(reason))
+    } finally {
+      working.current = false
+      setBusy(false)
+    }
+  }
+  async function query(nextQuery: ArchivePreviewQuery) {
+    if (working.current || !result) return
+    working.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const next = await queryArchivePreview(result.sessionId, nextQuery)
+      setResult(next)
+      setApplied(nextQuery)
+      setPage(Math.floor(nextQuery.skip / 100))
+    } catch (reason) {
+      setError(String(reason))
+    } finally {
+      working.current = false
+      setBusy(false)
+    }
+  }
+  async function selectMatches() {
+    if (working.current || !result) return
+    working.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      const paths = await selectArchivePreviewMatches(result.sessionId, applied)
+      const next = new Set([...selected, ...paths])
+      if (next.size > 100_000)
+        throw new Error("单次最多选择 10 万项，请清空选择或缩小范围。")
+      setSelected(next)
     } catch (reason) {
       setError(String(reason))
     } finally {
@@ -94,10 +152,7 @@ export function ArchivePreviewButton({
       setCancelling(false)
     }
   }
-  const matches =
-    result?.entries.filter((entry) =>
-      entry.path.toLocaleLowerCase().includes(search.toLocaleLowerCase())
-    ) ?? []
+  const matches = result?.entries ?? []
   return (
     <>
       <Button
@@ -111,14 +166,21 @@ export function ArchivePreviewButton({
       <Sheet
         open={open}
         onOpenChange={(next) => {
-          if (!action) setOpen(next)
+          if (!action) {
+            setOpen(next)
+            if (!next && previewId.current) {
+              void closeArchivePreview(previewId.current).catch((reason) =>
+                setError(String(reason))
+              )
+            }
+          }
         }}
       >
         <SheetContent className="flex w-full flex-col sm:max-w-2xl">
           <SheetHeader>
             <SheetTitle>归档内容预览</SheetTitle>
             <SheetDescription>
-              勾选文件或目录可提取到新建文件夹。完整性检查读取整包数据但不解压。均使用已知密码，不展开嵌套归档。
+              搜索覆盖整个归档，选择目录包含其全部子条目。提取到新建文件夹，执行前重新检查目录。使用已知密码，不展开嵌套归档。
             </SheetDescription>
           </SheetHeader>
           <div className="flex min-h-0 flex-1 flex-col gap-3 px-4 pb-4">
@@ -128,7 +190,7 @@ export function ArchivePreviewButton({
                   ? "正在检查整包数据…"
                   : action === "extract"
                     ? "正在提取所选条目…"
-                    : "正在读取目录…"}
+                    : "正在读取或查询完整目录…"}
               </p>
             )}
             {error && (
@@ -146,7 +208,7 @@ export function ArchivePreviewButton({
               </Button>
               <Button
                 disabled={
-                  busy || !!action || !selected.size || !!result?.truncated
+                  busy || !!action || !selected.size || !!result?.selectionError
                 }
                 onClick={() => void execute("extract")}
               >
@@ -170,6 +232,21 @@ export function ArchivePreviewButton({
                 </Button>
               )}
             </div>
+            {busy && !action && !result && (
+              <Button
+                variant="outline"
+                disabled={cancelling}
+                onClick={() => {
+                  if (!previewId.current) return
+                  setCancelling(true)
+                  void closeArchivePreview(previewId.current)
+                    .catch((reason) => setError(String(reason)))
+                    .finally(() => setCancelling(false))
+                }}
+              >
+                取消读取
+              </Button>
+            )}
             {outcome && (
               <div role="status" className="space-y-2 text-sm">
                 <p>{outcome.message}</p>
@@ -196,42 +273,88 @@ export function ArchivePreviewButton({
                   {result.totalEntries.toLocaleString()} 项 · 声明大小{" "}
                   {result.totalBytes.toLocaleString()} 字节
                 </p>
-                {result.truncated && (
-                  <p className="text-xs text-muted-foreground">
-                    仅展示前 5000
-                    项，搜索也仅覆盖这些条目。选择性解压不可用，可使用整包解压。
+                {result.selectionError && (
+                  <p role="alert" className="text-sm text-destructive">
+                    {result.selectionError}
                   </p>
                 )}
                 <Input
-                  disabled={!!action}
+                  disabled={busy || !!action}
                   aria-label="搜索归档内容"
                   placeholder="按路径搜索"
                   value={search}
                   onChange={(event) => {
                     setSearch(event.target.value)
-                    setPage(0)
+                  }}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter")
+                      void query({
+                        text: search,
+                        kind,
+                        extension: kind === "directories" ? "" : extension,
+                        skip: 0,
+                      })
                   }}
                 />
+                <div className="flex flex-wrap items-center gap-2">
+                  <ToggleGroup
+                    aria-label="条目类型"
+                    value={[kind]}
+                    disabled={busy || !!action}
+                    onValueChange={(value) => {
+                      if (value[0])
+                        setKind(value[0] as ArchivePreviewQuery["kind"])
+                    }}
+                  >
+                    <ToggleGroupItem value="all">全部</ToggleGroupItem>
+                    <ToggleGroupItem value="files">文件</ToggleGroupItem>
+                    <ToggleGroupItem value="directories">目录</ToggleGroupItem>
+                  </ToggleGroup>
+                  <Input
+                    className="w-36"
+                    aria-label="按扩展名筛选"
+                    placeholder="扩展名，如 txt"
+                    value={extension}
+                    disabled={busy || !!action || kind === "directories"}
+                    onChange={(event) => setExtension(event.target.value)}
+                  />
+                  <Button
+                    variant="outline"
+                    disabled={busy || !!action}
+                    onClick={() =>
+                      void query({
+                        text: search,
+                        kind,
+                        extension: kind === "directories" ? "" : extension,
+                        skip: 0,
+                      })
+                    }
+                  >
+                    搜索全部条目
+                  </Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  当前查询匹配 {result.matchedCount.toLocaleString()}{" "}
+                  项；选择会跨页保留。修改筛选后点击“搜索全部条目”。
+                </p>
                 <div className="flex gap-2">
                   <Button
                     variant="outline"
                     size="sm"
-                    disabled={!!action || !!result.truncated}
-                    onClick={() =>
-                      setSelected(
-                        new Set([
-                          ...selected,
-                          ...matches.filter((e) => !e.link).map((e) => e.path),
-                        ])
-                      )
+                    disabled={
+                      busy ||
+                      !!action ||
+                      !!result.selectionError ||
+                      result.matchedCount === 0
                     }
+                    onClick={() => void selectMatches()}
                   >
                     选择筛选结果
                   </Button>
                   <Button
                     variant="ghost"
                     size="sm"
-                    disabled={!!action || !selected.size}
+                    disabled={busy || !!action || !selected.size}
                     onClick={() => setSelected(new Set())}
                   >
                     清空选择
@@ -239,39 +362,37 @@ export function ArchivePreviewButton({
                 </div>
                 <ScrollArea className="min-h-0 flex-1">
                   <ul className="space-y-2">
-                    {matches
-                      .slice(page * 100, (page + 1) * 100)
-                      .map((entry, index) => (
-                        <li
-                          key={index}
-                          className="rounded-lg border p-3 text-sm"
-                        >
-                          <div className="flex items-start gap-3">
-                            <Checkbox
-                              aria-label={`选择 ${entry.path}`}
-                              checked={selected.has(entry.path)}
-                              disabled={
-                                !!action || !!result.truncated || entry.link
-                              }
-                              onCheckedChange={(checked) =>
-                                setSelected((previous) => {
-                                  const next = new Set(previous)
-                                  if (checked) next.add(entry.path)
-                                  else next.delete(entry.path)
-                                  return next
-                                })
-                              }
-                            />
-                            <p className="break-all">
-                              {entry.directory ? "目录" : "文件"} · {entry.path}
-                            </p>
-                          </div>
-                          <p className="text-xs text-muted-foreground">
-                            {entry.size.toLocaleString()} 字节
-                            {entry.encrypted ? " · 已加密" : ""}
+                    {matches.map((entry, index) => (
+                      <li key={index} className="rounded-lg border p-3 text-sm">
+                        <div className="flex items-start gap-3">
+                          <Checkbox
+                            aria-label={`选择 ${entry.path}`}
+                            checked={selected.has(entry.path)}
+                            disabled={
+                              busy ||
+                              !!action ||
+                              !!result.selectionError ||
+                              entry.link
+                            }
+                            onCheckedChange={(checked) =>
+                              setSelected((previous) => {
+                                const next = new Set(previous)
+                                if (checked) next.add(entry.path)
+                                else next.delete(entry.path)
+                                return next
+                              })
+                            }
+                          />
+                          <p className="break-all">
+                            {entry.directory ? "目录" : "文件"} · {entry.path}
                           </p>
-                        </li>
-                      ))}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                          {entry.size.toLocaleString()} 字节
+                          {entry.encrypted ? " · 已加密" : ""}
+                        </p>
+                      </li>
+                    ))}
                   </ul>
                   {matches.length === 0 && (
                     <p className="text-sm">没有匹配的条目。</p>
@@ -280,18 +401,27 @@ export function ArchivePreviewButton({
                 <div className="flex items-center gap-2">
                   <Button
                     variant="outline"
-                    disabled={page === 0}
-                    onClick={() => setPage(page - 1)}
+                    disabled={busy || !!action || page === 0}
+                    onClick={() =>
+                      void query({ ...applied, skip: (page - 1) * 100 })
+                    }
                   >
                     上一页
                   </Button>
                   <span className="text-sm">
-                    {page + 1} / {Math.max(1, Math.ceil(matches.length / 100))}
+                    {page + 1} /{" "}
+                    {Math.max(1, Math.ceil(result.matchedCount / 100))}
                   </span>
                   <Button
                     variant="outline"
-                    disabled={(page + 1) * 100 >= matches.length}
-                    onClick={() => setPage(page + 1)}
+                    disabled={
+                      busy ||
+                      !!action ||
+                      (page + 1) * 100 >= result.matchedCount
+                    }
+                    onClick={() =>
+                      void query({ ...applied, skip: (page + 1) * 100 })
+                    }
                   >
                     下一页
                   </Button>

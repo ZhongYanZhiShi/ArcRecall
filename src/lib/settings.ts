@@ -26,6 +26,7 @@ export type LoggingSettings = {
 }
 
 export type AppSettings = {
+  background?: BackgroundSettings
   autoUpdate?: boolean
   version?: number
   engine?: EngineSettings
@@ -38,6 +39,22 @@ export type AppSettings = {
     removeEmptyDirectories?: boolean
     flattenOutputDirectories?: boolean
   }
+}
+
+export type BackgroundSettings = { lowLoad: boolean; preventSleep: boolean }
+export type BackgroundStatus = {
+  supported: boolean
+  activeTasks: number
+  sleepRequestActive: boolean
+}
+export function getBackgroundStatus(): Promise<BackgroundStatus> {
+  return isDesktopRuntime()
+    ? invoke("background_status")
+    : Promise.resolve({
+        supported: false,
+        activeTasks: 0,
+        sleepRequestActive: false,
+      })
 }
 
 export type CompressionNamingSettings = {
@@ -208,6 +225,7 @@ export async function getSettings(): Promise<AppSettings> {
 }
 
 export type SettingsUpdate =
+  | { kind: "background"; value: BackgroundSettings }
   | {
       kind: "extractionLimits"
       value: { maxGib: number; maxEntries: number; maxDepth: number }
@@ -228,6 +246,9 @@ export async function updateSettings(
     return invoke<AppSettings>("settings_update", { update })
   const settings = await getSettings()
   switch (update.kind) {
+    case "background":
+      settings.background = update.value
+      break
     case "autoUpdate":
       settings.autoUpdate = update.value
       break

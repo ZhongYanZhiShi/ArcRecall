@@ -106,6 +106,7 @@ dependencies = [
  "dunce",
  "hex",
  "keyring",
+ "rusqlite",
  "serde",
  "serde_json",
  "tauri",

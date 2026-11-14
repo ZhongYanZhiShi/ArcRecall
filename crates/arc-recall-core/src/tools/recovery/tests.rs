@@ -4,6 +4,10 @@ use std::time::Duration;
 
 use super::*;
 
+#[path = "tests/additional_formats.rs"]
+mod additional_formats;
+#[path = "tests/checkpoints.rs"]
+mod checkpoints;
 #[path = "tests/zip_volumes.rs"]
 mod zip_volumes;
 
@@ -47,6 +51,25 @@ fn rejects_truncated_seven_zip_budget_output() {
     };
 
     assert!(parse_seven_zip_extraction_budget(&output).is_err());
+}
+
+#[test]
+fn unnamed_stream_consumes_one_entry_in_extraction_budget() {
+    let output = ProcessOutput {
+        exit_code: Some(0),
+        success: true,
+        stdout: "Type = xz\n----------\nSize = 2048\nPacked Size = 100\n".into(),
+        stderr: String::new(),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    };
+    assert_eq!(
+        parse_seven_zip_extraction_budget(&output).unwrap(),
+        ArchiveExtractionBudget {
+            entry_count: 1,
+            total_bytes: 2048
+        }
+    );
 }
 
 #[test]
@@ -444,6 +467,7 @@ fn successful_extraction_does_not_ignore_fingerprint_cancellation() {
         dictionary_path: directory.path().join("unused"),
         dictionary_count: 0,
         known_password: Some("known".into()),
+        checkpoint: None,
         work_directory: directory.path().join("work"),
     };
     let cancellation = CancellationToken::default();
@@ -474,6 +498,7 @@ fn missing_fingerprint_source_preserves_successful_extraction() {
         dictionary_path: directory.path().join("unused"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: directory.path().join("work"),
     };
     fs::remove_file(archive).unwrap();
@@ -768,6 +793,7 @@ fn seven_zip_verifies_and_extracts_encrypted_7z_and_zip() {
             dictionary_path: dir.path().join("empty.dict"),
             dictionary_count: 0,
             known_password: Some(password.into()),
+            checkpoint: None,
             work_directory: dir.path().join(format!("{name}-work")),
         };
         fs::create_dir_all(&job.work_directory).unwrap();
@@ -819,6 +845,7 @@ fn recovery_decodes_lz4_before_known_password_extraction() {
         dictionary_path: dir.path().join("unused.dict"),
         dictionary_count: 0,
         known_password: Some(password.into()),
+        checkpoint: None,
         work_directory,
     };
     let mut updates = Vec::new();
@@ -877,6 +904,7 @@ fn seven_zip_extracts_unencrypted_archive_without_password() {
         dictionary_path: dir.path().join("empty.dict"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("plain-work"),
     };
     fs::create_dir_all(&job.work_directory).unwrap();
@@ -926,6 +954,7 @@ fn seven_zip_recovers_disguised_two_part_archive_from_task_workspace() {
         dictionary_path: dir.path().join("unused.dict"),
         dictionary_count: 0,
         known_password: Some(password.into()),
+        checkpoint: None,
         work_directory: dir.path().join("split-work"),
     };
     let tools = RecoveryToolPaths {
@@ -999,6 +1028,7 @@ fn split_extraction_budget_counts_every_volume() {
         dictionary_path: directory.path().join("unused-dictionary"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: directory.path().join("work"),
     };
     let result = recover_and_extract_lazy(
@@ -1083,6 +1113,7 @@ fn recursive_cancellation_preserves_published_outputs_and_history_records() {
             dictionary_path: directory.path().join("unused.dict"),
             dictionary_count: 0,
             known_password: Some(password.into()),
+            checkpoint: None,
             work_directory: directory.path().join(format!("work-{boundary}")),
         };
         let cancellation = CancellationToken::default();
@@ -1186,6 +1217,7 @@ fn recursive_cumulative_budget_preserves_completed_archives_and_stops_siblings()
             dictionary_path: dir.path().join("unused"),
             dictionary_count: 0,
             known_password: None,
+            checkpoint: None,
             work_directory: dir.path().join(format!("work-{name}")),
         };
         let result = recover_and_extract_recursive_lazy(
@@ -1269,6 +1301,7 @@ fn recursive_empty_directory_cleanup_respects_setting_and_existing_outputs() {
                 dictionary_path: directory.path().join("unused.dict"),
                 dictionary_count: 0,
                 known_password: None,
+                checkpoint: None,
                 work_directory: directory.path().join("work"),
             };
             let result = recover_and_extract_recursive_lazy(
@@ -1364,6 +1397,7 @@ fn flattening_preserves_existing_roots_and_keeps_recursive_history_paths_valid()
                 dictionary_path: directory.path().join("unused.dict"),
                 dictionary_count: 0,
                 known_password: None,
+                checkpoint: None,
                 work_directory: directory.path().join("work"),
             };
             let result = recover_and_extract_recursive_lazy(
@@ -1438,6 +1472,7 @@ fn recursively_extracts_misleading_suffix_archive_with_inherited_password() {
         dictionary_path: dir.path().join("unused.dict"),
         dictionary_count: 0,
         known_password: Some(password.into()),
+        checkpoint: None,
         work_directory: dir.path().join("recursive-work"),
     };
     let tools = RecoveryToolPaths {
@@ -1523,6 +1558,7 @@ fn recursive_scan_file_limit_preserves_output_and_can_resume_with_a_higher_limit
         let job = RecoveryJob {
             archive_path: archive.clone(),
             output_directory: dir.path().join(format!("out-{limit}")),
+            checkpoint: None,
             work_directory: dir.path().join(format!("work-{limit}")),
             dictionary_path: dir.path().join("unused.dict"),
             dictionary_count: 0,
@@ -1799,6 +1835,7 @@ fn real_seven_zip_recovers_a_large_pe_overlay_recursively() {
             dictionary_path: directory.path().join("unused.dict"),
             dictionary_count: 0,
             known_password: Some(password.into()),
+            checkpoint: None,
             work_directory: directory.path().join(format!("{name}-work")),
         };
         let result = recover_and_extract_recursive_lazy(
@@ -1869,6 +1906,7 @@ fn recursively_reuses_dictionary_for_two_different_nested_passwords() {
         dictionary_path: dictionary_path.clone(),
         dictionary_count: 4,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("dictionary-recursive-work"),
     };
     let tools = RecoveryToolPaths {
@@ -2004,6 +2042,7 @@ fn recursively_uses_dictionary_after_inherited_password_fails_for_split_archive(
         dictionary_path: dictionary_path.clone(),
         dictionary_count: 1,
         known_password: Some(outer_password.into()),
+        checkpoint: None,
         work_directory: dir.path().join("nested-split-work"),
     };
     let tools = RecoveryToolPaths {
@@ -2061,6 +2100,7 @@ fn recursive_extraction_enforces_depth_limit() {
         dictionary_path: dir.path().join("unused.dict"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("depth-work"),
     };
     let tools = RecoveryToolPaths {
@@ -2131,6 +2171,7 @@ fn recursive_extraction_ignores_preexisting_output_archives() {
         dictionary_path: dir.path().join("unused.dict"),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("snapshot-work"),
     };
     let tools = RecoveryToolPaths {
@@ -2196,6 +2237,7 @@ fn dictionary_recovery_falls_back_to_seven_zip_when_external_tools_are_missing()
         dictionary_path,
         dictionary_count: candidates.len() as u64,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("fallback-work"),
     };
     let mut updates = Vec::new();
@@ -2291,6 +2333,7 @@ fn completed_external_engine_rechecks_long_candidates_with_seven_zip() {
             dictionary_path,
             dictionary_count: 2,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().join("work"),
         };
         fs::create_dir(&job.work_directory).unwrap();
@@ -2370,6 +2413,7 @@ fn recovers_openwall_rar3_and_rar5_with_known_password() {
             dictionary_path: dir.path().join("empty.dict"),
             dictionary_count: 0,
             known_password: Some(password.into()),
+            checkpoint: None,
             work_directory: dir.path().join(format!("{name}-work")),
         };
         fs::write(&job.dictionary_path, b"").unwrap();
@@ -2443,6 +2487,7 @@ fn dictionary_recovery_cracks_encrypted_7z_and_zip() {
             dictionary_path: dictionary_path.clone(),
             dictionary_count: 4,
             known_password: None,
+            checkpoint: None,
             work_directory: dir.path().join(format!("{name}-convert-work")),
         };
         fs::create_dir_all(&convert_job.work_directory).unwrap();
@@ -2467,6 +2512,7 @@ fn dictionary_recovery_cracks_encrypted_7z_and_zip() {
                 dictionary_path: dictionary_path.clone(),
                 dictionary_count: 4,
                 known_password: None,
+                checkpoint: None,
                 work_directory: dir.path().join(format!("{name}-{engine_path}-work")),
             };
             fs::create_dir_all(&job.work_directory).unwrap();
@@ -2563,6 +2609,7 @@ fn dictionary_recovery_handles_renamed_archives_in_windows_paths() {
             dictionary_path: dictionary_path.clone(),
             dictionary_count: 2,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().join(format!("work-{index}")),
         };
         fs::create_dir(&job.work_directory).unwrap();
@@ -2582,6 +2629,7 @@ fn dictionary_recovery_handles_renamed_archives_in_windows_paths() {
         for (engine, active_tools) in [("auto", &tools), ("john", &john_only)] {
             let job = RecoveryJob {
                 output_directory: directory.path().join(format!("out-{index}-{engine}")),
+                checkpoint: None,
                 work_directory: directory.path().join(format!("work-{index}-{engine}")),
                 ..job.clone()
             };
@@ -2672,6 +2720,7 @@ fn cancel_token_kills_long_running_hashcat_attempt() {
         dictionary_path,
         dictionary_count: 100_000,
         known_password: None,
+        checkpoint: None,
         work_directory: dir.path().join("cancel-work"),
     };
     fs::create_dir_all(&job.work_directory).unwrap();

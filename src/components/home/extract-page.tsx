@@ -1,5 +1,6 @@
 "use client"
 import { ArchiveDiagnostics } from "./archive-diagnostics"
+import { RecoveryCheckpoints } from "./recovery-checkpoints"
 
 import { getCurrentWebview } from "@tauri-apps/api/webview"
 import * as React from "react"
@@ -26,6 +27,7 @@ import {
   type RecoveryCapabilities,
   type RecoveryComputeMode,
   type RecoveryTaskStatus,
+  type RecoveryCheckpoint,
 } from "@/lib/recovery"
 import { uniqueArchivePaths } from "@/lib/recovery-queue"
 import {
@@ -80,6 +82,7 @@ export function ExtractPage({
     null
   )
   const [recursive, setRecursive] = React.useState(true)
+  const [maxDepth, setMaxDepth] = React.useState(5)
   const [computeMode, setComputeMode] =
     React.useState<RecoveryComputeMode>("gpuPreferred")
   const [computeModeBusy, setComputeModeBusy] = React.useState(false)
@@ -187,6 +190,7 @@ export function ExtractPage({
       .then((settings) => {
         if (!disposed) {
           setComputeMode(settings.recovery?.computeMode ?? "gpuPreferred")
+          setMaxDepth(settings.recovery?.extractionLimits?.maxDepth ?? 5)
         }
       })
       .catch(() => undefined)
@@ -627,6 +631,29 @@ export function ExtractPage({
     )
   }, [task])
 
+  const handleResumeCheckpoint = async (checkpoint: RecoveryCheckpoint) => {
+    if (isInputLocked()) throw new Error("请等待当前任务结束。")
+    operationBusy.current = true
+    analysisRequestId.current += 1
+    setBusy(true)
+    setError(null)
+    try {
+      const started = await startRecovery({
+        archivePath: checkpoint.archivePath,
+        checkpointId: checkpoint.id,
+      })
+      setAnalysis(null)
+      setSelectedQueueItemId(null)
+      setPasswordTaskId(null)
+      setPasswordCopied(false)
+      setReattachedTaskId(null)
+      setTask(started)
+    } finally {
+      operationBusy.current = false
+      setBusy(false)
+    }
+  }
+
   const [subscribeToQueueTask] = React.useState(() =>
     createRecoveryTaskSubscription(recoveryQueue, (latest) => {
       setTask(latest)
@@ -695,6 +722,10 @@ export function ExtractPage({
     <ExtractPageView
       workflowTools={
         <>
+          <RecoveryCheckpoints
+            disabled={planningDisabled}
+            onResume={handleResumeCheckpoint}
+          />
           <ProcessingPresets
             value={processingOptions}
             disabled={planningDisabled}
@@ -721,6 +752,7 @@ export function ExtractPage({
       openWhenDone={openWhenDone}
       setOpenWhenDone={setOpenWhenDone}
       recursive={recursive}
+      maxDepth={maxDepth}
       setRecursive={setRecursive}
       computeMode={computeMode}
       computeModeBusy={computeModeBusy}

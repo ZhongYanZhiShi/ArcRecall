@@ -33,6 +33,8 @@ static RECOVERY_TASK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RecoveryStartRequest {
+    #[serde(default)]
+    checkpoint_id: Option<String>,
     queue_entry_id: Option<u32>,
     #[serde(default)]
     dictionary_group: Option<String>,
@@ -136,6 +138,27 @@ async fn recovery_start_inner(
         &state.archive_task_starting,
         "另一个归档任务正在启动，请勿重复提交。",
     )?;
+    if let Some(id) = request.checkpoint_id.clone() {
+        if request.queue_entry_id.is_some() || request.rescan_task_id.is_some() {
+            return Err("断点继续不能与队列或补扫请求混用。".into());
+        }
+        let root = state.paths.root.join("recovery-checkpoints");
+        let checkpoint = tauri::async_runtime::spawn_blocking(move || {
+            arc_recall_core::recovery_checkpoint_info(&root, &id).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if checkpoint.busy {
+            return Err("该断点正在使用。".into());
+        }
+        request.archive_path = checkpoint.archive_path;
+        request.output_directory = Some(checkpoint.output_directory);
+        request.compute_mode = checkpoint.compute_mode;
+        request.recursive = checkpoint.recursive;
+        request.dictionary_group = None;
+        request.known_password = None;
+        request.avoid_output_collision = true;
+    }
     write_log(
         &state.logger,
         LogLevel::Debug,
@@ -307,6 +330,7 @@ async fn recovery_start_inner(
         output_directory: path_for_display(&output_directory),
         compute_mode: request.compute_mode,
         recursive_enabled: request.recursive,
+        recursive_max_depth: recovery_settings.extraction_limits.max_depth,
         recursive_depth: 0,
         current_archive_path: Some(analysis.archive_path.clone()),
         current_archive_format_label: Some(analysis.format_label.clone()),
@@ -371,6 +395,12 @@ async fn recovery_start_inner(
         dictionary_path: dictionary_path.clone(),
         dictionary_count: 0,
         known_password: manual_password,
+        checkpoint: Some(arc_recall_core::RecoveryCheckpointOptions {
+            directory: state.paths.root.join("recovery-checkpoints"),
+            resume_id: request.checkpoint_id.clone(),
+            output_directory: None,
+            recursive: request.recursive,
+        }),
         work_directory: work_directory.clone(),
     };
     let status_for_worker = Arc::clone(&status);
@@ -397,7 +427,7 @@ async fn recovery_start_inner(
                 .with_record_path(record_path);
         let mut last_logged_phase = None;
         let outcome = catch_recovery_panic(|| {
-            if resume.is_none() && job.known_password.is_none() {
+            if resume.is_none() && job.known_password.is_none() && request.checkpoint_id.is_none() {
                 update_recovery_preparation(
                     &status_for_history,
                     "正在后台计算完整归档指纹并查找本机历史密码。",

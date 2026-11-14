@@ -67,6 +67,14 @@ pub struct StoredRecoveryPassword {
     pub protected_password: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveredArchiveLocation {
+    pub archive_path: Option<String>,
+    pub output_directory: Option<String>,
+    pub verified_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecoveryHistoryEntry {
@@ -293,6 +301,19 @@ impl RecoveryHistoryStore {
                 )
                 .optional()?
                 .flatten())
+        })
+    }
+
+    /// Exact content match, deliberately excluding credential columns.
+    pub fn location_by_fingerprint(
+        &self,
+        fingerprint_sha256: &str,
+    ) -> Result<Option<RecoveredArchiveLocation>, RecoveryHistoryError> {
+        let fingerprint = normalize_fingerprint(fingerprint_sha256)?;
+        self.with_connection(|conn| {
+            Ok(conn.query_row("SELECT archive_path,output_directory,last_verified_at_ms FROM recovery_history WHERE fingerprint_sha256=?1", [fingerprint], |row| {
+                Ok(RecoveredArchiveLocation { archive_path: row.get(0)?, output_directory: row.get(1)?, verified_at_ms: row.get(2)? })
+            }).optional()?)
         })
     }
 

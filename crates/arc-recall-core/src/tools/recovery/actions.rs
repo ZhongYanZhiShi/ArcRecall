@@ -25,7 +25,23 @@ pub fn run_archive_action(
     workspace: &Path,
     cancellation: &CancellationToken,
 ) -> Result<ArchiveActionResult, String> {
-    action(request, seven_zip, workspace, cancellation).map_err(|error| {
+    run_archive_action_with_limits(
+        request,
+        seven_zip,
+        workspace,
+        cancellation,
+        &crate::settings::ExtractionLimits::default(),
+    )
+}
+
+pub fn run_archive_action_with_limits(
+    request: &ArchiveActionRequest,
+    seven_zip: &Path,
+    workspace: &Path,
+    cancellation: &CancellationToken,
+    limits: &crate::settings::ExtractionLimits,
+) -> Result<ArchiveActionResult, String> {
+    action(request, seven_zip, workspace, cancellation, limits).map_err(|error| {
         if cancellation.is_cancelled() && !error.contains("无法清理") {
             "操作已取消。".into()
         } else {
@@ -39,9 +55,13 @@ fn action(
     seven_zip: &Path,
     workspace: &Path,
     cancellation: &CancellationToken,
+    limits: &crate::settings::ExtractionLimits,
 ) -> Result<ArchiveActionResult, String> {
     let analysis = analyze_archive(&request.path).map_err(|e| e.to_string())?;
-    let budget = TaskDiskBudget::default();
+    let budget = TaskDiskBudget::new(
+        u64::from(limits.max_gib) * 1024 * 1024 * 1024,
+        u64::from(limits.max_entries),
+    );
     let materialized = materialize_split_archive(&analysis, workspace, cancellation, &budget)
         .map_err(|e| e.to_string())?;
     let mut archive = materialized
@@ -92,15 +112,16 @@ fn action(
             message: "完整性检查通过，当前归档所有条目均可读取；未展开检查嵌套归档。".into(),
         });
     }
-    let listing =
-        super::super::preview::preview_archive(&archive, Some(password), seven_zip, cancellation)?;
-    if listing.truncated {
-        return Err("归档超过 5000 项，暂不支持选择性解压，请使用整包解压。".into());
-    }
-    let selected = select_entries(
-        &listing,
-        request.selected_paths.as_deref().unwrap_or_default(),
+    // Rebuild from the current source before extraction; a retained UI index is
+    // never used as authority for filesystem writes.
+    let listing = super::super::preview::ArchivePreviewIndex::build(
+        &archive,
+        Some(password),
+        seven_zip,
+        workspace,
+        cancellation,
     )?;
+    let selected = listing.select(request.selected_paths.as_deref().unwrap_or_default())?;
     let declared = seven_zip::ArchiveExtractionBudget {
         entry_count: selected.len() as u64,
         total_bytes: selected
@@ -108,7 +129,8 @@ fn action(
             .map(|e| e.size)
             .fold(0u64, u64::saturating_add),
     };
-    seven_zip::check_extraction_budget(declared, analysis.file_size).map_err(|e| e.to_string())?;
+    seven_zip::check_extraction_budget(declared, analysis.file_size, &budget)
+        .map_err(|e| e.to_string())?;
     let parent = request
         .output_parent
         .as_ref()
@@ -139,6 +161,7 @@ fn action(
         dictionary_path: PathBuf::new(),
         dictionary_count: 0,
         known_password: None,
+        checkpoint: None,
         work_directory: workspace.into(),
     };
     let input = RecoveryInput {
@@ -170,127 +193,4 @@ fn action(
         entry_count: count,
         message: format!("已提取 {count} 个条目，保留归档内部目录结构。"),
     })
-}
-
-fn safe_member(path: &str) -> bool {
-    !path.is_empty()
-        && !path.chars().any(char::is_control)
-        && !path.contains(':')
-        && !path.contains(['*', '?', '<', '>', '"', '|'])
-        && !path.starts_with(['/', '\\'])
-        && path.split(['/', '\\']).all(|part| {
-            let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-            let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                || (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && stem.len() == 4
-                    && stem.as_bytes()[3].is_ascii_digit();
-            !part.is_empty()
-                && part != "."
-                && part != ".."
-                && !part.ends_with(['.', ' '])
-                && !reserved
-        })
-}
-
-fn select_entries<'a>(
-    listing: &'a super::super::preview::ArchivePreview,
-    paths: &[String],
-) -> Result<Vec<&'a super::super::preview::ArchivePreviewEntry>, String> {
-    if paths.is_empty() || paths.len() > 5000 {
-        return Err("请选择 1–5000 个条目。".into());
-    }
-    // Fail closed for ambiguous listings and links, including ancestors of selected files.
-    if listing
-        .entries
-        .iter()
-        .any(|e| e.link || !safe_member(&e.path))
-    {
-        return Err("归档包含链接或不安全路径，无法选择性解压。".into());
-    }
-    let mut unique = std::collections::HashSet::new();
-    if listing
-        .entries
-        .iter()
-        .any(|entry| !unique.insert(entry.path.replace('\\', "/").to_lowercase()))
-    {
-        return Err("归档包含重名路径，无法可靠选择条目，请使用整包解压。".into());
-    }
-    let by_path: std::collections::HashMap<_, _> = listing
-        .entries
-        .iter()
-        .map(|e| (e.path.as_str(), e))
-        .collect();
-    let mut directories = Vec::new();
-    let mut exact = std::collections::HashSet::new();
-    for path in paths {
-        let entry = by_path
-            .get(path.as_str())
-            .ok_or("所选条目已不存在，请重新读取归档目录。")?;
-        exact.insert(path.as_str());
-        if entry.directory {
-            directories.push(path.replace('\\', "/") + "/");
-        }
-    }
-    let selected = listing
-        .entries
-        .iter()
-        .filter(|entry| {
-            exact.contains(entry.path.as_str())
-                || directories
-                    .iter()
-                    .any(|prefix| entry.path.replace('\\', "/").starts_with(prefix))
-        })
-        .collect();
-    Ok(selected)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::super::super::preview::{ArchivePreview, ArchivePreviewEntry};
-    use super::*;
-    #[test]
-    fn directory_selection_respects_boundaries_and_rejects_stale_members_and_links() {
-        let mut listing = ArchivePreview {
-            entries: ["目录", "目录/资料.txt", "目录-其他/资料.txt", "@文件.txt"]
-                .iter()
-                .enumerate()
-                .map(|(i, path)| ArchivePreviewEntry {
-                    path: (*path).into(),
-                    size: 1,
-                    directory: i == 0,
-                    encrypted: false,
-                    link: false,
-                })
-                .collect(),
-            total_entries: 4,
-            total_bytes: 3,
-            truncated: false,
-        };
-        assert_eq!(select_entries(&listing, &["目录".into()]).unwrap().len(), 2);
-        assert_eq!(
-            select_entries(&listing, &["@文件.txt".into()])
-                .unwrap()
-                .len(),
-            1
-        );
-        assert!(select_entries(&listing, &[]).is_err());
-        assert!(select_entries(&listing, &["不存在.txt".into()]).is_err());
-        listing.entries[0].link = true;
-        assert!(select_entries(&listing, &["目录/资料.txt".into()]).is_err());
-    }
-    #[test]
-    fn selected_members_reject_escape_and_line_injection() {
-        for path in [
-            "../outside",
-            "C:/outside",
-            "/outside",
-            "folder\nextra",
-            "folder/../file",
-            "folder/file.",
-        ] {
-            assert!(!safe_member(path));
-        }
-        assert!(safe_member("[测试分组] 中文目录/资料.txt"));
-        assert!(safe_member("@literal.txt"));
-    }
 }

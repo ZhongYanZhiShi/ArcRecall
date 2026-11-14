@@ -38,6 +38,8 @@ pub(crate) async fn archive_space_preflight(
         .recovery
         .extraction_limits;
     tauri::async_runtime::spawn_blocking(move || {
+        let analysis = arc_recall_core::tools::analyze_archive(std::path::Path::new(&path))
+            .map_err(|e| e.to_string())?;
         let listing = arc_recall_core::tools::preview_archive(
             std::path::Path::new(&path),
             password.as_deref(),
@@ -50,8 +52,14 @@ pub(crate) async fn archive_space_preflight(
             declared_bytes: listing.total_bytes,
             entries: listing.total_entries,
             available_bytes: available,
-            exceeds_limit: listing.total_bytes > u64::from(limits.max_gib) * 1024 * 1024 * 1024
-                || listing.total_entries as u64 > u64::from(limits.max_entries),
+            exceeds_limit: arc_recall_core::tools::check_extraction_limits(
+                u64::from(limits.max_gib) * 1024 * 1024 * 1024,
+                u64::from(limits.max_entries),
+                analysis.file_size,
+                listing.total_bytes,
+                listing.total_entries as u64,
+            )
+            .is_err(),
             insufficient_space: available
                 .is_some_and(|bytes| bytes < listing.total_bytes.saturating_add(256 * 1024 * 1024)),
         })

@@ -740,6 +740,93 @@ if (process.argv.includes("--data-management-only")) {
   process.exit(0)
 }
 
+if (process.argv.includes("--checkpoints-only")) {
+  try {
+    await launch()
+    const { prepareCheckpoints, verifyCheckpointRestart } =
+      await import("./desktop-checkpoints.mjs")
+    const fixture = await prepareCheckpoints({
+      invoke,
+      archive,
+      password,
+      data,
+    })
+    await close()
+    await launch()
+    await verifyCheckpointRestart({ invoke, page, evidence, fixture })
+    assert.deepEqual(errors, [])
+  } finally {
+    await close(false)
+  }
+  console.log(`Checkpoint evidence: ${evidence}`)
+  process.exit(0)
+}
+
+if (process.argv.includes("--additional-formats-only")) {
+  try {
+    await launch()
+    const { verifyAdditionalFormats } =
+      await import("./desktop-additional-formats.mjs")
+    await verifyAdditionalFormats({
+      invoke,
+      page,
+      archive,
+      password,
+      data,
+      evidence,
+      sevenZip,
+    })
+    assert.deepEqual(errors, [])
+  } finally {
+    await close(false)
+  }
+  console.log(`Additional formats evidence: ${evidence}`)
+  process.exit(0)
+}
+
+if (process.argv.includes("--background-settings-only")) {
+  try {
+    await launch()
+    const { verifyBackgroundSettings, verifyBackgroundRestart } =
+      await import("./desktop-background-settings.mjs")
+    await verifyBackgroundSettings({ invoke, page, data, evidence })
+    await close()
+    await launch()
+    await verifyBackgroundRestart({ invoke, page })
+    assert.deepEqual(errors, [])
+  } finally {
+    await close(false)
+  }
+  console.log(`Background settings evidence: ${evidence}`)
+  process.exit(0)
+}
+
+if (process.argv.includes("--duplicates-only")) {
+  try {
+    await launch()
+    const { verifyDuplicates } = await import("./desktop-duplicates.mjs")
+    await verifyDuplicates({ invoke, page, archive, password, data, evidence })
+    assert.deepEqual(errors, [])
+  } finally {
+    await close(false)
+  }
+  console.log(`Duplicate check evidence: ${evidence}`)
+  process.exit(0)
+}
+
+if (process.argv.includes("--preview-index-only")) {
+  try {
+    await launch()
+    const { verifyIndexedPreview } = await import("./desktop-preview-index.mjs")
+    await verifyIndexedPreview({ invoke, page, data, evidence, sevenZip })
+    assert.deepEqual(errors, [])
+  } finally {
+    await close(false)
+  }
+  console.log(`Full index evidence: ${evidence}`)
+  process.exit(0)
+}
+
 if (process.argv.includes("--workflows-only")) {
   try {
     await launch()

@@ -75,12 +75,15 @@ fn pattern(name: &str) -> Option<Pattern> {
             index: 0,
         });
     }
-    if ext.len() == 3 && ext.starts_with('r') && ext[1..].bytes().all(|b| b.is_ascii_digit()) {
+    if ext.len() == 3
+        && (b'r'..=b'z').contains(&ext.as_bytes()[0])
+        && ext.as_bytes()[1..].iter().all(u8::is_ascii_digit)
+    {
         return Some(Pattern {
             stem: stem.into(),
             kind: Kind::RarOld,
             width: 2,
-            index: ext[1..].parse::<u32>().ok()? + 1,
+            index: u32::from(ext.as_bytes()[0] - b'r') * 100 + ext[1..].parse::<u32>().ok()? + 1,
         });
     }
     None
@@ -92,7 +95,12 @@ fn filename(p: &Pattern, index: u32) -> String {
         Kind::Zip => format!("{}.z{:0width$}", p.stem, index, width = p.width),
         Kind::RarPart => format!("{}.part{:0width$}.rar", p.stem, index, width = p.width),
         Kind::RarOld if index == 0 => format!("{}.rar", p.stem),
-        Kind::RarOld => format!("{}.r{:02}", p.stem, index - 1),
+        Kind::RarOld => format!(
+            "{}.{}{:02}",
+            p.stem,
+            char::from(b'r' + ((index - 1) / 100) as u8),
+            (index - 1) % 100
+        ),
     }
 }
 pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
@@ -105,7 +113,7 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         analysis_error: None,
         recognizable: false,
     };
-    let Some(p) = path.file_name().and_then(|s| s.to_str()).and_then(pattern) else {
+    let Some(mut p) = path.file_name().and_then(|s| s.to_str()).and_then(pattern) else {
         result
             .warnings
             .push("未识别到常规分卷命名；仍会按文件内容检查归档。".into());
@@ -115,6 +123,22 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         apply_analysis(&mut result);
         return Ok(result);
     };
+    if p.kind == Kind::Zip
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.len() == 3 && s.starts_with(['z', 'Z']))
+    {
+        let mut prefix = [0; 7];
+        if fs::File::open(path)
+            .and_then(|mut file| file.read_exact(&mut prefix))
+            .is_ok()
+            && prefix.starts_with(b"Rar!\x1a\x07")
+        {
+            p.kind = Kind::RarOld;
+            p.index += 801;
+        }
+    }
     let mut found: BTreeMap<u32, PathBuf> = BTreeMap::new();
     for (position, entry) in fs::read_dir(parent).map_err(|e| e.to_string())?.enumerate() {
         if position >= 20_000 {
@@ -127,9 +151,20 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         if !entry.file_type().map_err(|e| e.to_string())?.is_file() {
             continue;
         }
-        let Some(candidate) = entry.file_name().to_str().and_then(pattern) else {
+        let Some(mut candidate) = entry.file_name().to_str().and_then(pattern) else {
             continue;
         };
+        if p.kind == Kind::RarOld
+            && candidate.kind == Kind::Zip
+            && entry
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.len() == 3 && s.starts_with(['z', 'Z']))
+        {
+            candidate.kind = Kind::RarOld;
+            candidate.index += 801;
+        }
         if candidate.stem != p.stem || candidate.kind != p.kind {
             continue;
         }
@@ -194,9 +229,10 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
     }
     result.existing = found.values().map(|p| super::path_for_display(p)).collect();
     if matches!(p.kind, Kind::RarOld | Kind::RarPart) {
-        result
-            .warnings
-            .push("RAR 多分卷支持尚不完整；连续卷号不能证明末卷齐全。".into());
+        result.warnings.push(
+            "RAR 加密文件头的卷组仍需输入正确密码检查完整性；仅有连续文件名不能证明末卷齐全。"
+                .into(),
+        );
     }
     result
         .warnings
@@ -209,6 +245,11 @@ fn apply_analysis(result: &mut VolumeDiagnostics) {
         Ok(analysis) => {
             result.recognizable = result.missing.is_empty();
             result.primary_path = analysis.archive_path;
+            result.existing = analysis
+                .volume_paths
+                .iter()
+                .map(|path| super::path_for_display(path))
+                .collect();
         }
         Err(e) => result.analysis_error = Some(e.to_string()),
     }

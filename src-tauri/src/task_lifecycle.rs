@@ -7,6 +7,8 @@ use arc_recall_core::CancellationToken;
 
 #[derive(Default)]
 struct LifecycleState {
+    prevent_sleep: bool,
+    sleep_request: Option<crate::power::SleepRequest>,
     closing: bool,
     updating: bool,
     next_id: u64,
@@ -21,6 +23,21 @@ pub(crate) struct TaskLifecycle {
 }
 
 impl TaskLifecycle {
+    pub(crate) fn configure_sleep(&self, enabled: bool) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if enabled && !state.tasks.is_empty() && state.sleep_request.is_none() {
+            state.sleep_request = Some(crate::power::SleepRequest::acquire()?);
+        } else if !enabled {
+            state.sleep_request = None;
+        }
+        state.prevent_sleep = enabled;
+        Ok(())
+    }
+
+    pub(crate) fn background_status(&self) -> (usize, bool) {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        (state.tasks.len(), state.sleep_request.is_some())
+    }
     pub(crate) fn update_blocked(&self) -> bool {
         let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
         state.closing || state.updating || !state.tasks.is_empty()
@@ -33,6 +50,9 @@ impl TaskLifecycle {
         }
         if state.updating {
             return Err("应用正在安装更新，无法启动新任务。".into());
+        }
+        if state.prevent_sleep && state.sleep_request.is_none() {
+            state.sleep_request = Some(crate::power::SleepRequest::acquire()?);
         }
         state.next_id += 1;
         let id = state.next_id;
@@ -110,6 +130,9 @@ impl Drop for TaskLease {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         state.tasks.remove(&self.id);
+        if state.tasks.is_empty() {
+            state.sleep_request = None;
+        }
         self.lifecycle.finished.notify_all();
     }
 }
@@ -234,6 +257,28 @@ mod tests {
     use super::*;
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[cfg(windows)]
+    #[test]
+    fn power_request_tracks_live_tasks_and_releases_on_disable_completion_and_shutdown() {
+        let lifecycle = Arc::new(TaskLifecycle::default());
+        lifecycle.configure_sleep(true).unwrap();
+        assert_eq!(lifecycle.background_status(), (0, false));
+        let first = lifecycle.begin().unwrap();
+        let second = lifecycle.begin().unwrap();
+        assert_eq!(lifecycle.background_status(), (2, true));
+        std::thread::spawn(move || drop(first)).join().unwrap();
+        assert_eq!(lifecycle.background_status(), (1, true));
+        lifecycle.configure_sleep(false).unwrap();
+        assert_eq!(lifecycle.background_status(), (1, false));
+        lifecycle.configure_sleep(true).unwrap();
+        lifecycle.request_shutdown();
+        assert!(second.cancellation.is_cancelled());
+        assert_eq!(lifecycle.background_status(), (1, true));
+        drop(second);
+        assert_eq!(lifecycle.background_status(), (0, false));
+        assert!(lifecycle.begin().is_err());
+    }
 
     #[test]
     fn update_requires_idle_app_and_excludes_new_tasks_until_released() {

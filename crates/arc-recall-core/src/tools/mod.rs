@@ -1,5 +1,7 @@
 mod bundle;
 mod compression;
+mod duplicates;
+pub use duplicates::{ArchiveDuplicateReport, check_archive_duplicates};
 mod folder_scan;
 mod hashcat;
 mod install_io;
@@ -9,7 +11,7 @@ pub mod volume_diagnostics;
 pub use folder_scan::{FolderScanResult, scan_archive_folder};
 mod recovery;
 mod runner;
-pub use preview::{ArchivePreview, preview_archive};
+pub use preview::{ArchivePreview, ArchivePreviewIndex, ArchivePreviewQuery, preview_archive};
 
 pub use bundle::{
     ENGINE_BUNDLE_MANIFEST_VERSION, ENGINE_BUNDLE_TARGET, EngineBundleError, EngineComponentStatus,
@@ -30,16 +32,18 @@ pub use recovery::{
     ArchiveActionRequest, ArchiveActionResult, ArchiveAnalysis, ArchiveFormat,
     DEFAULT_RECURSIVE_MAX_ARCHIVES, DEFAULT_RECURSIVE_MAX_DEPTH,
     DEFAULT_SCAN_MAX_FILES_PER_DIRECTORY, DictionaryProgress, HashcatProgress, RecoveredArchive,
-    RecoveryCapabilities, RecoveryComputeDevice, RecoveryComputeMode, RecoveryDictionary,
-    RecoveryError, RecoveryJob, RecoveryMethodCapability, RecoveryOperation, RecoveryPhase,
-    RecoveryResult, RecoveryTiming, RecoveryToolPaths, RecoveryUpdate, RecursiveRecoveryOptions,
-    RecursiveRecoveryResult, SkippedScanDirectory, analyze_archive, available_space,
-    create_repaired_archive_copy, detect_archive_format, fingerprint_archive_sha256,
-    fingerprint_archive_sha256_with_cancellation, fingerprint_file_sha256, path_for_display,
-    probe_recovery_capabilities, recover_and_extract, recover_and_extract_lazy,
-    recover_and_extract_recursive_lazy, resume_recursive_scan_lazy, run_archive_action,
+    RecoveryCapabilities, RecoveryCheckpointInfo, RecoveryCheckpointOptions, RecoveryComputeDevice,
+    RecoveryComputeMode, RecoveryDictionary, RecoveryError, RecoveryJob, RecoveryMethodCapability,
+    RecoveryOperation, RecoveryPhase, RecoveryResult, RecoveryTiming, RecoveryToolPaths,
+    RecoveryUpdate, RecursiveRecoveryOptions, RecursiveRecoveryResult, SkippedScanDirectory,
+    analyze_archive, available_space, check_extraction_limits, create_repaired_archive_copy,
+    delete_recovery_checkpoint, detect_archive_format, fingerprint_archive_sha256,
+    fingerprint_archive_sha256_with_cancellation, fingerprint_file_sha256,
+    list_recovery_checkpoints, path_for_display, probe_recovery_capabilities, recover_and_extract,
+    recover_and_extract_lazy, recover_and_extract_recursive_lazy, recovery_checkpoint_info,
+    resume_recursive_scan_lazy, run_archive_action, run_archive_action_with_limits,
 };
 pub use runner::{
     CancellationToken, ProcessOutput, ProcessRequest, ProcessRunnerError, run_process,
-    strawberry_perl_path_entries,
+    set_low_load, strawberry_perl_path_entries,
 };

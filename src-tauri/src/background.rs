@@ -5,6 +5,24 @@ use tauri::{
 };
 use tauri_plugin_notification::NotificationExt;
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BackgroundStatus {
+    supported: bool,
+    active_tasks: usize,
+    sleep_request_active: bool,
+}
+
+#[tauri::command]
+pub(crate) fn background_status(state: tauri::State<'_, crate::AppState>) -> BackgroundStatus {
+    let (active_tasks, sleep_request_active) = state.lifecycle.background_status();
+    BackgroundStatus {
+        supported: cfg!(windows),
+        active_tasks,
+        sleep_request_active,
+    }
+}
+
 pub(crate) fn setup(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "打开 ArcRecall", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "exit", "退出并停止任务", true, None::<&str>)?;

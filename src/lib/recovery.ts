@@ -5,7 +5,14 @@ import { createAsyncRefreshCache } from "@/lib/async-refresh-cache"
 import { isDesktopRuntime } from "@/lib/runtime"
 import { openRememberingDirectory } from "@/lib/file-dialog"
 
-export type ArchiveFormat = "sevenZip" | "zip" | "rar3" | "rar5"
+export type ArchiveFormat =
+  | "sevenZip"
+  | "zip"
+  | "rar3"
+  | "rar5"
+  | "tar"
+  | "gzip"
+  | "xz"
 export type RecoveryComputeMode = "gpuPreferred" | "cpuOnly"
 export type RecoveryComputeDevice = "gpu" | "cpu"
 export type RecoveryFailureKind =
@@ -116,6 +123,7 @@ export type RecoveryTaskStatus = {
   outputDirectory: string
   computeMode: RecoveryComputeMode
   recursiveEnabled: boolean
+  recursiveMaxDepth?: number
   recursiveDepth: number
   currentArchivePath: string | null
   currentArchiveFormatLabel?: string | null
@@ -146,6 +154,7 @@ export type RecoveryTaskStatus = {
 }
 
 export type RecoveryStartRequest = {
+  checkpointId?: string
   dictionaryGroup?: string | null
   queueEntryId?: number
   rescanTaskId?: string
@@ -155,6 +164,30 @@ export type RecoveryStartRequest = {
   avoidOutputCollision?: boolean
   recursive?: boolean
   computeMode?: RecoveryComputeMode
+}
+
+export type RecoveryCheckpoint = {
+  id: string
+  archivePath: string
+  outputDirectory: string
+  createdAtMs: number
+  candidateCount: number
+  completedCandidates: number
+  computeMode: RecoveryComputeMode
+  recursive: boolean
+  engine: string | null
+  busy: boolean
+  error: string | null
+}
+
+export async function listRecoveryCheckpoints(): Promise<RecoveryCheckpoint[]> {
+  requireDesktopRuntime()
+  return invoke("recovery_checkpoints")
+}
+
+export async function deleteRecoveryCheckpoint(id: string): Promise<void> {
+  requireDesktopRuntime()
+  return invoke("recovery_checkpoint_delete", { id })
 }
 
 function requireDesktopRuntime(): void {

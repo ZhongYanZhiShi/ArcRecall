@@ -9,11 +9,18 @@ use super::runner::{
 
 mod actions;
 mod archive;
-pub use actions::{ArchiveActionRequest, ArchiveActionResult, run_archive_action};
+pub use actions::{
+    ArchiveActionRequest, ArchiveActionResult, run_archive_action, run_archive_action_with_limits,
+};
+pub mod checkpoint;
 mod cleanup;
 mod cracking;
+pub use checkpoint::{
+    RecoveryCheckpointInfo, RecoveryCheckpointOptions, delete_recovery_checkpoint,
+    list_recovery_checkpoints, recovery_checkpoint_info,
+};
 mod disk_budget;
-pub use disk_budget::available_space;
+pub use disk_budget::{available_space, check_extraction_limits};
 mod flatten;
 use disk_budget::TaskDiskBudget;
 mod recursive;
@@ -63,6 +70,9 @@ pub enum ArchiveFormat {
     Zip,
     Rar3,
     Rar5,
+    Tar,
+    Gzip,
+    Xz,
 }
 
 impl ArchiveFormat {
@@ -72,6 +82,9 @@ impl ArchiveFormat {
             Self::Zip => "ZIP",
             Self::Rar3 => "RAR3",
             Self::Rar5 => "RAR5",
+            Self::Tar => "TAR",
+            Self::Gzip => "GZIP",
+            Self::Xz => "XZ",
         }
     }
 
@@ -80,6 +93,9 @@ impl ArchiveFormat {
             Self::SevenZip => "7z",
             Self::Zip => "zip",
             Self::Rar3 | Self::Rar5 => "rar",
+            Self::Tar => "tar",
+            Self::Gzip => "gz",
+            Self::Xz => "xz",
         }
     }
 }
@@ -337,6 +353,7 @@ pub struct RecoveryToolPaths {
 
 #[derive(Debug, Clone)]
 pub struct RecoveryJob {
+    pub checkpoint: Option<RecoveryCheckpointOptions>,
     pub archive_path: PathBuf,
     pub output_directory: PathBuf,
     pub dictionary_path: PathBuf,
@@ -457,7 +474,7 @@ pub struct SkippedScanDirectory {
 pub enum RecoveryError {
     #[error("找不到文件：{0}")]
     NotFound(String),
-    #[error("当前仅支持 7z、ZIP、RAR3 和 RAR5 归档")]
+    #[error("当前支持 7z、ZIP、RAR3、RAR5、TAR、GZIP 和 XZ 归档")]
     UnsupportedFormat,
     #[error("恢复引擎缺失：{0}")]
     MissingTool(String),
@@ -475,6 +492,8 @@ pub enum RecoveryError {
     Io(#[from] std::io::Error),
     #[error("{0}")]
     Message(String),
+    #[error("{0}")]
+    Checkpoint(String),
 }
 
 pub fn recover_and_extract(
@@ -534,6 +553,51 @@ fn recover_single_archive(
 ) -> Result<RecoveryResult, RecoveryError> {
     validate_base_job_inputs(job, tools)?;
     let analysis = analyze_archive(&job.archive_path)?;
+    let mut workspace = checkpoint::CheckpointWorkspace::open(
+        job,
+        &analysis,
+        compute_mode,
+        cancellation,
+        precomputed_fingerprint_sha256,
+    )?;
+    let mut durable_job = job.clone();
+    if let Some(workspace) = &workspace {
+        durable_job.work_directory = workspace.directory.join("work");
+    }
+    let result = recover_single_archive_in_workspace(
+        &durable_job,
+        &analysis,
+        tools,
+        cancellation,
+        compute_mode,
+        disk_budget,
+        precomputed_fingerprint_sha256,
+        &mut || match &mut workspace {
+            Some(workspace) => workspace.dictionary(prepare_dictionary, cancellation),
+            None => prepare_dictionary(),
+        },
+        report,
+    );
+    if result.is_ok()
+        && let Some(workspace) = &mut workspace
+    {
+        workspace.complete();
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_single_archive_in_workspace(
+    job: &RecoveryJob,
+    analysis: &ArchiveAnalysis,
+    tools: &RecoveryToolPaths,
+    cancellation: &CancellationToken,
+    compute_mode: RecoveryComputeMode,
+    disk_budget: &TaskDiskBudget,
+    precomputed_fingerprint_sha256: Option<&str>,
+    prepare_dictionary: &mut impl FnMut() -> Result<RecoveryDictionary, RecoveryError>,
+    report: &mut impl FnMut(RecoveryUpdate),
+) -> Result<RecoveryResult, RecoveryError> {
     let mut report_with_format = |mut update: RecoveryUpdate| {
         update.archive_format = Some(analysis.format);
         report(update);
@@ -545,7 +609,7 @@ fn recover_single_archive(
     let mut archive_bytes = analysis.file_size;
     let mut converter_archive_paths = analysis.volume_paths.clone();
     let split_materialization =
-        materialize_split_archive(&analysis, &job.work_directory, cancellation, disk_budget)?;
+        materialize_split_archive(analysis, &job.work_directory, cancellation, disk_budget)?;
 
     if let Some(materialization) = &split_materialization {
         report(RecoveryUpdate::stage(
@@ -616,11 +680,20 @@ fn recover_single_archive(
         return timed_operation(RecoveryOperation::Fingerprint, report, |_| {
             attach_recovered_archive(
                 success_result(&processing_job, None, "7-Zip", "归档无需密码，已直接解压。"),
-                &analysis,
+                analysis,
                 precomputed_fingerprint_sha256,
                 cancellation,
             )
         });
+    }
+
+    if matches!(
+        analysis.format,
+        ArchiveFormat::Tar | ArchiveFormat::Gzip | ArchiveFormat::Xz
+    ) {
+        return Err(RecoveryError::InvalidArchive(
+            "未加密格式的完整性检查失败，请检查文件是否损坏或截断。".into(),
+        ));
     }
 
     if let Some(password) = job
@@ -645,7 +718,7 @@ fn recover_single_archive(
                         "优先密码",
                         "优先密码验证通过，归档已解压。",
                     ),
-                    &analysis,
+                    analysis,
                     precomputed_fingerprint_sha256,
                     cancellation,
                 )
@@ -702,7 +775,7 @@ fn recover_single_archive(
     timed_operation(RecoveryOperation::Fingerprint, report, |_| {
         attach_recovered_archive(
             result,
-            &analysis,
+            analysis,
             precomputed_fingerprint_sha256,
             cancellation,
         )

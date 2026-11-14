@@ -34,6 +34,8 @@ fn lock_restore(paths: &AppPaths) -> Result<fs::File, String> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PortableSettings {
+    #[serde(default)]
+    pub background: Option<crate::settings::BackgroundSettings>,
     pub auto_update: bool,
     pub logging: LoggingSettings,
     pub recovery: RecoverySettings,
@@ -41,6 +43,7 @@ pub struct PortableSettings {
 impl PortableSettings {
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self {
+            background: Some(settings.background),
             auto_update: settings.auto_update,
             logging: settings.logging.clone(),
             recovery: settings.recovery.clone(),
@@ -51,6 +54,9 @@ impl PortableSettings {
             return Err("备份的日志设置无效。".into());
         }
         let mut settings = store.load().map_err(|e| e.to_string())?;
+        if let Some(background) = self.background {
+            settings.background = background;
+        }
         settings.auto_update = self.auto_update;
         settings.logging = self.logging.clone();
         settings.recovery = self.recovery.clone();
@@ -321,6 +327,31 @@ mod tests {
         let settings = SettingsStore::open(&paths.settings).unwrap();
         (paths, dictionary, settings)
     }
+    #[test]
+    fn older_portable_settings_preserve_background_preferences() {
+        let temp = tempfile::tempdir().unwrap();
+        let (_, _, settings) = setup(temp.path());
+        let background = crate::settings::BackgroundSettings {
+            low_load: true,
+            prevent_sleep: true,
+        };
+        settings
+            .update_preferences(SettingsUpdate::Background(background))
+            .unwrap();
+        let mut json =
+            serde_json::to_value(PortableSettings::from_settings(&AppSettings::default())).unwrap();
+        json.as_object_mut().unwrap().remove("background");
+        let portable: PortableSettings = serde_json::from_value(json).unwrap();
+        portable.apply(&settings).unwrap();
+        assert_eq!(
+            SettingsStore::open(settings.path())
+                .unwrap()
+                .load()
+                .unwrap()
+                .background,
+            background
+        );
+    }
     fn seed(paths: &AppPaths, dictionary: &DictionaryCandidateStore, settings: &SettingsStore) {
         CompressionPresetStore::open(&paths.root.join("compression-presets.db"))
             .unwrap()
@@ -460,6 +491,8 @@ mod tests {
         let mut private = settings.load().unwrap();
         private.engine.hashcat_path = "private-engine-location".into();
         private.ai.rename_prompt = "private-ai-prompt".into();
+        private.background.low_load = true;
+        private.background.prevent_sleep = true;
         settings.save(&private).unwrap();
         let backup = source.exports.join("backup.arcrecall");
         create(&source, &dictionary, &settings, &backup).unwrap();
@@ -500,6 +533,7 @@ mod tests {
         assert_eq!(records[0].state, "interrupted");
         assert_eq!(records[0].operation, TaskOperation::IntegrityCheck);
         assert!(!preferences.load().unwrap().auto_update);
+        assert_eq!(preferences.load().unwrap().background, private.background);
         assert_eq!(
             preferences.load().unwrap().engine.hashcat_path,
             "local-engine"

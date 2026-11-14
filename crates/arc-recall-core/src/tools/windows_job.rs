@@ -7,16 +7,24 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
 };
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_CPU_RATE_CONTROL_ENABLE,
+    JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectCpuRateControlInformation, JobObjectExtendedLimitInformation, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
 
 pub(super) struct ProcessJob(OwnedHandle);
 
 impl ProcessJob {
+    #[cfg(test)]
     pub(super) fn new() -> io::Result<Self> {
+        Self::with_low_load(false)
+    }
+
+    pub(super) fn with_low_load(low_load: bool) -> io::Result<Self> {
         // No inheritable handle: when ArcRecall exits the kernel closes the last owner.
         let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if raw.is_null() {
@@ -25,6 +33,11 @@ impl ProcessJob {
         let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if low_load {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+            limits.BasicLimitInformation.PriorityClass =
+                windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS;
+        }
         let ok = unsafe {
             SetInformationJobObject(
                 handle.as_raw_handle(),
@@ -35,6 +48,24 @@ impl ProcessJob {
         };
         if ok == 0 {
             return Err(io::Error::last_os_error());
+        }
+        if low_load {
+            let rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+                ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE
+                    | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+                Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: 2500 },
+            };
+            if unsafe {
+                SetInformationJobObject(
+                    handle.as_raw_handle(),
+                    JobObjectCpuRateControlInformation,
+                    (&rate as *const JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+                    std::mem::size_of_val(&rate) as u32,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
         }
         Ok(Self(handle))
     }
@@ -98,6 +129,57 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Foundation::{DuplicateHandle, ERROR_ACCESS_DENIED};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    #[test]
+    fn low_load_job_sets_os_cpu_cap_and_priority_without_changing_standard_jobs() {
+        use windows_sys::Win32::System::JobObjects::QueryInformationJobObject;
+        for enabled in [false, true] {
+            let job = ProcessJob::with_low_load(enabled).unwrap();
+            let mut rate = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        job.0.as_raw_handle(),
+                        JobObjectCpuRateControlInformation,
+                        (&mut rate as *mut JOBOBJECT_CPU_RATE_CONTROL_INFORMATION).cast(),
+                        std::mem::size_of_val(&rate) as u32,
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                rate.ControlFlags & JOB_OBJECT_CPU_RATE_CONTROL_ENABLE != 0,
+                enabled
+            );
+            if enabled {
+                assert_eq!(unsafe { rate.Anonymous.CpuRate }, 2500);
+            }
+            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            assert_ne!(
+                unsafe {
+                    QueryInformationJobObject(
+                        job.0.as_raw_handle(),
+                        JobObjectExtendedLimitInformation,
+                        (&mut limits as *mut JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                        std::mem::size_of_val(&limits) as u32,
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            assert_eq!(
+                limits.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_PRIORITY_CLASS != 0,
+                enabled
+            );
+            if enabled {
+                assert_eq!(
+                    limits.BasicLimitInformation.PriorityClass,
+                    windows_sys::Win32::System::Threading::BELOW_NORMAL_PRIORITY_CLASS
+                );
+            }
+        }
+    }
 
     #[test]
     fn termination_reports_os_errors() {

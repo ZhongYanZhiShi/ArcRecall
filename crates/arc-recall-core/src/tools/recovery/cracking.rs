@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 #[cfg(test)]
@@ -22,6 +22,7 @@ use super::{
 const HASHCAT_ARCHIVE_MODES: [u32; 13] = [
     11600, 12500, 13000, 13600, 17200, 17210, 17220, 17225, 17230, 17240, 17250, 23700, 23800,
 ];
+use super::checkpoint;
 
 #[derive(Debug, Clone)]
 pub(super) struct HashRecord {
@@ -97,7 +98,11 @@ pub(super) fn recover_with_dictionary(
                     let hash_file = job
                         .work_directory
                         .join(format!("hashcat-{record_index}.hash"));
-                    fs::write(&hash_file, format!("{}\n", record.hash))?;
+                    checkpoint::write_hash(
+                        &hash_file,
+                        &format!("{}\n", record.hash),
+                        job.checkpoint.is_some(),
+                    )?;
                     let modes =
                         identify_hashcat_modes(&hash_file, &record.hash, tools, cancellation);
                     for mode in modes {
@@ -144,6 +149,7 @@ pub(super) fn recover_with_dictionary(
                             Err(RecoveryError::Cancelled) => {
                                 return Err(RecoveryError::Cancelled);
                             }
+                            Err(error @ RecoveryError::Checkpoint(_)) => return Err(error),
                             Err(error) => {
                                 fallback_reasons.push(format!("{engine} 执行失败：{error}"));
                                 break;
@@ -205,6 +211,7 @@ pub(super) fn recover_with_dictionary(
                     }
                 }
                 Err(RecoveryError::Cancelled) => return Err(RecoveryError::Cancelled),
+                Err(error @ RecoveryError::Checkpoint(_)) => return Err(error),
                 Err(error) => fallback_reasons.push(format!("John CPU 执行失败：{error}")),
             }
         } else {
@@ -279,6 +286,7 @@ pub(super) fn validate_dictionary_input(job: &RecoveryJob) -> Result<(), Recover
 
 fn converter_is_available(tools: &RecoveryToolPaths, format: ArchiveFormat) -> bool {
     match format {
+        ArchiveFormat::Tar | ArchiveFormat::Gzip | ArchiveFormat::Xz => false,
         ArchiveFormat::SevenZip => {
             resolve_seven_zip_converter(&tools.john_tools_directory, &tools.perl).is_some()
         }
@@ -291,6 +299,7 @@ fn converter_is_available(tools: &RecoveryToolPaths, format: ArchiveFormat) -> b
 
 fn converter_name(format: ArchiveFormat) -> &'static str {
     match format {
+        ArchiveFormat::Tar | ArchiveFormat::Gzip | ArchiveFormat::Xz => "7-Zip",
         ArchiveFormat::SevenZip => "7z2john",
         ArchiveFormat::Zip => "zip2john",
         ArchiveFormat::Rar3 | ArchiveFormat::Rar5 => "rar2john",
@@ -569,15 +578,32 @@ fn run_internal_dictionary(
     let file = fs::File::open(&job.dictionary_path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut line = String::new();
-    let mut attempted = 0u64;
+    let cursor_key = format!("internal-{covered_password_bytes:?}");
+    let cursor = checkpoint::cpu_cursor(job, &cursor_key)?;
+    if cursor.offset > reader.get_ref().metadata()?.len() || cursor.attempted > job.dictionary_count
+    {
+        return Err(RecoveryError::Message("CPU 字典断点超出快照范围。".into()));
+    }
+    reader.seek(SeekFrom::Start(cursor.offset))?;
+    let mut offset = cursor.offset;
+    let mut attempted = cursor.attempted;
+    let save_cursor = |offset, attempted| {
+        checkpoint::save_cpu_cursor(
+            job,
+            &cursor_key,
+            checkpoint::CpuCursor { offset, attempted },
+        )
+    };
     let mut reported_oversized_candidate = false;
 
     loop {
         ensure_not_cancelled(cancellation)?;
         line.clear();
-        if reader.read_line(&mut line)? == 0 {
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
             break;
         }
+        offset += read as u64;
         if line.ends_with('\n') {
             line.pop();
             if line.ends_with('\r') {
@@ -592,6 +618,9 @@ fn run_internal_dictionary(
         if already_verified.contains(&line)
             || covered_password_bytes.is_some_and(|limit| line.len() <= limit)
         {
+            // These candidates are covered by a completed external step. Scanning
+            // them again is cheap; avoid an fsync for every line of a huge wordlist.
+            // The next actual verification persists the entire preceding offset.
             continue;
         }
         let mut update = RecoveryUpdate::progress(
@@ -626,6 +655,7 @@ fn run_internal_dictionary(
                         ));
                         reported_oversized_candidate = true;
                     }
+                    save_cursor(offset, attempted)?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -646,6 +676,7 @@ fn run_internal_dictionary(
                 "7-Zip CPU 兜底找到的密码已通过复验并完成解压。",
             )));
         }
+        save_cursor(offset, attempted)?;
     }
 
     report(RecoveryUpdate::progress(
@@ -685,6 +716,9 @@ fn hash_extraction_request(
     let john_dir = &tools.john_tools_directory;
     let mut current_dir = john_dir.clone();
     let (program, args, uses_perl) = match format {
+        ArchiveFormat::Tar | ArchiveFormat::Gzip | ArchiveFormat::Xz => {
+            return Err(RecoveryError::UnsupportedFormat);
+        }
         ArchiveFormat::SevenZip => {
             let converter =
                 resolve_seven_zip_converter(john_dir, &tools.perl).ok_or_else(|| {
@@ -818,13 +852,65 @@ fn run_hashcat(
     cancellation: &CancellationToken,
     report: &mut impl FnMut(RecoveryUpdate),
 ) -> Result<CrackAttempt, RecoveryError> {
-    let output_file = job
-        .work_directory
-        .join(format!("hashcat-{mode}-{}.found", device.opencl_type()));
-    let _ = fs::remove_file(&output_file);
+    let key = format!(
+        "{}-{mode}-{}",
+        hash_file.file_stem().unwrap().to_string_lossy(),
+        device.opencl_type()
+    );
+    let output_file = job.work_directory.join(format!("{key}.found"));
+    let restore_file = job.work_directory.join(format!("{key}.restore"));
+    if job.checkpoint.is_none() {
+        let _ = fs::remove_file(&output_file);
+    }
     let mut request = ProcessRequest::new(&tools.hashcat);
     request.args = hashcat_dictionary_args(job, hash_file, mode, device, &output_file);
+    if request.low_load {
+        request
+            .args
+            .insert(0, OsString::from("--workload-profile=1"));
+    }
     request.current_dir = tools.hashcat.parent().map(Path::to_path_buf);
+    if job.checkpoint.is_some() {
+        request.args.retain(|arg| arg != "--restore-disable");
+        request.args.insert(
+            0,
+            OsString::from(format!("--restore-file-path={}", restore_file.display())),
+        );
+        request.args.insert(
+            0,
+            OsString::from(format!(
+                "--session=arc-{}-{key}",
+                job.work_directory
+                    .parent()
+                    .unwrap()
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+            )),
+        );
+    }
+    let saved_engine = checkpoint::prepare_engine(job, &key, &request)?;
+    if let Some(saved) = &saved_engine {
+        if let Some(limit) = saved.exhausted_limit {
+            return Ok(CrackAttempt::Exhausted(limit));
+        }
+        if output_file.is_file()
+            && let Some(password) = read_first_password(&output_file)?
+        {
+            return Ok(CrackAttempt::Found(password));
+        }
+        if checkpoint::restore_available(&restore_file, saved, false)? {
+            request.args = vec![
+                OsString::from("--restore"),
+                OsString::from(format!("--restore-file-path={}", restore_file.display())),
+            ];
+            report(RecoveryUpdate::stage(
+                RecoveryPhase::Hashcat,
+                Some(device.engine_label()),
+                "正在从 Hashcat 已保存的检查点继续；最后一个未保存批次可能重新验证。",
+            ));
+        }
+    }
     request.timeout = Duration::from_secs(7 * 24 * 60 * 60);
     request.max_output_bytes = 8 * 1024 * 1024;
 
@@ -832,6 +918,9 @@ fn run_hashcat(
         &request,
         Some(cancellation),
         |line| {
+            if let Some(saved) = &saved_engine {
+                checkpoint::capture_restore(&restore_file, saved, false);
+            }
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -857,12 +946,16 @@ fn run_hashcat(
     {
         return Ok(CrackAttempt::Found(password));
     }
-    Ok(match output.exit_code {
+    let attempt = match output.exit_code {
         Some(1) => hashcat_password_limit(&output.stdout, &output.stderr)
             .map(CrackAttempt::Exhausted)
             .unwrap_or(CrackAttempt::Failed),
         _ => CrackAttempt::Failed,
-    })
+    };
+    if let CrackAttempt::Exhausted(limit) = attempt {
+        checkpoint::engine_exhausted(job, &key, limit)?;
+    }
+    Ok(attempt)
 }
 
 fn hashcat_dictionary_args(
@@ -1032,8 +1125,14 @@ fn run_john(
         .map(|record| record.john_line.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    fs::write(&hash_file, format!("{content}\n"))?;
-    let _ = fs::remove_file(&pot_file);
+    checkpoint::write_hash(
+        &hash_file,
+        &format!("{content}\n"),
+        job.checkpoint.is_some(),
+    )?;
+    if job.checkpoint.is_none() {
+        let _ = fs::remove_file(&pot_file);
+    }
 
     let john = tools.john_tools_directory.join("john.exe");
     let mut request = ProcessRequest::new(john);
@@ -1046,10 +1145,34 @@ fn run_john(
         hash_file.as_os_str().to_owned(),
     ];
     request.current_dir = Some(tools.john_tools_directory.clone());
+    let saved_engine = checkpoint::prepare_engine(job, "john", &request)?;
+    let restore_file = session_file.with_extension("rec");
+    if let Some(saved) = &saved_engine {
+        if let Some(limit) = saved.exhausted_limit {
+            return Ok(CrackAttempt::Exhausted(limit));
+        }
+        if let Some(password) = john_found_password(&pot_file, records)? {
+            return Ok(CrackAttempt::Found(password));
+        }
+        if checkpoint::restore_available(&restore_file, saved, true)? {
+            request.args = vec![OsString::from(format!(
+                "--restore={}",
+                session_file.display()
+            ))];
+            report(RecoveryUpdate::stage(
+                RecoveryPhase::John,
+                Some("John CPU"),
+                "正在从 John 已保存的检查点继续；最后一个未保存批次可能重新验证。",
+            ));
+        }
+    }
     request.timeout = Duration::from_secs(7 * 24 * 60 * 60);
     request.max_output_bytes = 8 * 1024 * 1024;
     let output =
         super::super::runner::run_process_stderr_observed(&request, Some(cancellation), |line| {
+            if let Some(saved) = &saved_engine {
+                checkpoint::capture_restore(&restore_file, saved, true);
+            }
             if let Some(progress) = parse_john_progress(line) {
                 let mut update = RecoveryUpdate::stage(
                     RecoveryPhase::John,
@@ -1065,20 +1188,32 @@ fn run_john(
             other => RecoveryError::Process(other.to_string()),
         })?;
 
-    if pot_file.is_file() {
-        let pot = fs::read_to_string(&pot_file)?;
-        let hashes: Vec<_> = records.iter().map(|record| record.hash.as_str()).collect();
-        for line in pot.lines() {
-            if let Some(password) = password_from_pot_line(line, &hashes) {
-                return Ok(CrackAttempt::Found(password));
-            }
-        }
+    if let Some(password) = john_found_password(&pot_file, records)? {
+        return Ok(CrackAttempt::Found(password));
     }
     Ok(if output.success {
-        CrackAttempt::Exhausted(john_password_limit(records))
+        let limit = john_password_limit(records);
+        checkpoint::engine_exhausted(job, "john", limit)?;
+        CrackAttempt::Exhausted(limit)
     } else {
         CrackAttempt::Failed
     })
+}
+
+fn john_found_password(
+    pot_file: &Path,
+    records: &[HashRecord],
+) -> Result<Option<String>, RecoveryError> {
+    if pot_file.is_file() {
+        let pot = fs::read_to_string(pot_file)?;
+        let hashes: Vec<_> = records.iter().map(|record| record.hash.as_str()).collect();
+        for line in pot.lines() {
+            if let Some(password) = password_from_pot_line(line, &hashes) {
+                return Ok(Some(password));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn verify_crack_attempt(
@@ -1220,6 +1355,7 @@ mod tests {
             dictionary_path: directory.path().join("dictionary.txt"),
             dictionary_count: 2,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().into(),
         };
         let tools = RecoveryToolPaths {
@@ -1274,6 +1410,7 @@ mod tests {
             dictionary_path: directory.path().join("dictionary"),
             dictionary_count: 4,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().into(),
         };
         let args = hashcat_dictionary_args(
@@ -1387,6 +1524,7 @@ mod tests {
             dictionary_path: directory.path().join("dictionary"),
             dictionary_count: 2,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().join("unused-work"),
         };
         fs::write(
@@ -1492,6 +1630,7 @@ mod tests {
             dictionary_path: directory.path().join("dictionary"),
             dictionary_count: 0,
             known_password: None,
+            checkpoint: None,
             work_directory: directory.path().join("work"),
         };
         let volumes = vec![

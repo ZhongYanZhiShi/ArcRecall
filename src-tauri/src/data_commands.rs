@@ -185,6 +185,10 @@ pub(crate) async fn database_restore_apply(
             .load()
             .map_err(|e| e.to_string())?;
         apply_logging_settings(&state.logger, &settings.logging)?;
+        state
+            .lifecycle
+            .configure_sleep(settings.background.prevent_sleep)?;
+        arc_recall_core::tools::set_low_load(settings.background.low_load);
     }
     write_log(
         &state.logger,
@@ -456,9 +460,22 @@ pub(crate) fn settings_update(
 ) -> Result<AppSettings, String> {
     let result = {
         let store = state.settings.lock().map_err(|error| error.to_string())?;
-        store
+        let previous = store.load().map_err(|error| error.to_string())?;
+        // Reject a failed OS request before persisting a setting that could not
+        // take effect. The same settings lock serializes rollback with writers.
+        if let SettingsUpdate::Background(background) = &update {
+            state.lifecycle.configure_sleep(background.prevent_sleep)?;
+        }
+        let result = store
             .update_preferences(update)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string());
+        match &result {
+            Ok(settings) => arc_recall_core::tools::set_low_load(settings.background.low_load),
+            Err(_) => state
+                .lifecycle
+                .configure_sleep(previous.background.prevent_sleep)?,
+        }
+        result
     };
     match &result {
         Ok(settings) => {
@@ -530,6 +547,8 @@ mod tests {
             .unwrap();
         let lifecycle = Arc::new(TaskLifecycle::default());
         AppState {
+            duplicate_check: Arc::new(Mutex::new(None)),
+            preview_sessions: Arc::new(crate::PreviewSessions::default()),
             queue_journal: Arc::new(Mutex::new(crate::queue_journal::QueueJournal::new(
                 paths.root.join("recovery-queue.json"),
             ))),

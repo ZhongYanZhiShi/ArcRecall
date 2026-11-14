@@ -1,0 +1,195 @@
+"use client"
+
+import * as React from "react"
+import { Button } from "@/components/ui/button"
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+} from "@/components/ui/sheet"
+import {
+  listRecoveryCheckpoints,
+  deleteRecoveryCheckpoint,
+  type RecoveryCheckpoint,
+} from "@/lib/recovery"
+import { archiveNameFromPath } from "./recovery-view-utils"
+
+export function RecoveryCheckpoints({
+  disabled,
+  onResume,
+}: {
+  disabled: boolean
+  onResume: (checkpoint: RecoveryCheckpoint) => Promise<void>
+}) {
+  const [open, setOpen] = React.useState(false)
+  const [items, setItems] = React.useState<RecoveryCheckpoint[]>([])
+  const [busy, setBusy] = React.useState(false)
+  const [error, setError] = React.useState<string | null>(null)
+  const [confirmDelete, setConfirmDelete] = React.useState<string | null>(null)
+  const active = React.useRef(false)
+
+  async function perform(action: () => Promise<void>) {
+    if (active.current) return
+    active.current = true
+    setBusy(true)
+    setError(null)
+    try {
+      await action()
+    } catch (reason) {
+      setError(String(reason))
+    } finally {
+      active.current = false
+      setBusy(false)
+    }
+  }
+  const refresh = () =>
+    perform(async () => setItems(await listRecoveryCheckpoints()))
+  return (
+    <>
+      <Button
+        variant="outline"
+        size="sm"
+        disabled={disabled || busy}
+        onClick={() => {
+          setOpen(true)
+          setConfirmDelete(null)
+          void refresh()
+        }}
+      >
+        继续密码恢复
+      </Button>
+      <Sheet
+        open={open}
+        onOpenChange={(value) => {
+          if (!busy) setOpen(value)
+        }}
+      >
+        <SheetContent className="flex flex-col sm:max-w-2xl">
+          <SheetHeader>
+            <SheetTitle>可继续的密码恢复</SheetTitle>
+            <SheetDescription>
+              使用中断时的字典快照，继续前检查归档及全部分卷。已完成的解压不会回滚；输出位置被占用时创建新目录。
+            </SheetDescription>
+          </SheetHeader>
+          <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-6 pb-6">
+            <p className="text-xs text-muted-foreground">
+              7-Zip 从已验证的候选之后继续；Hashcat / John
+              从最近的引擎检查点继续，未保存的批次会重验。引擎尚未保存检查点时从该引擎开头继续。
+              快照与引擎结果仅保留在本机，不包含在备份中，完成后自动清理。
+            </p>
+            {error && (
+              <p role="alert" className="text-sm text-destructive">
+                {error}
+              </p>
+            )}
+            {busy && (
+              <p role="status" className="text-sm">
+                正在处理…
+              </p>
+            )}
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={() => void refresh()}
+            >
+              刷新断点
+            </Button>
+            {!busy && !items.length && (
+              <p className="text-sm text-muted-foreground">
+                没有可继续的密码恢复任务。
+              </p>
+            )}
+            {items.map((item) => (
+              <section
+                key={item.id}
+                aria-label={
+                  archiveNameFromPath(item.archivePath) || "损坏的断点"
+                }
+                className="space-y-3 rounded-xl border p-4"
+              >
+                <p className="font-medium break-all">
+                  {archiveNameFromPath(item.archivePath) || "损坏的断点"}
+                </p>
+                <p className="text-xs break-all text-muted-foreground">
+                  {item.archivePath}
+                </p>
+                <p className="text-xs break-all text-muted-foreground">
+                  输出：{item.outputDirectory || "未知"}
+                </p>
+                <p className="text-sm">
+                  {item.engine || "准备中"} · 字典{" "}
+                  {item.candidateCount.toLocaleString()} 条
+                  {item.engine === "7-Zip CPU" &&
+                    ` · 已验证 ${item.completedCandidates.toLocaleString()} 条`}
+                  {item.busy && " · 正在运行"}
+                </p>
+                {item.error && (
+                  <p className="text-sm text-destructive">{item.error}</p>
+                )}
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    disabled={
+                      disabled || busy || item.busy || Boolean(item.error)
+                    }
+                    onClick={() =>
+                      void perform(async () => {
+                        await onResume(item)
+                        setOpen(false)
+                      })
+                    }
+                  >
+                    继续恢复
+                  </Button>
+                  {confirmDelete === item.id ? (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="destructive"
+                        disabled={busy || item.busy}
+                        onClick={() =>
+                          void perform(async () => {
+                            await deleteRecoveryCheckpoint(item.id)
+                            setItems((current) =>
+                              current.filter((entry) => entry.id !== item.id)
+                            )
+                            setConfirmDelete(null)
+                          })
+                        }
+                      >
+                        确认删除断点
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={busy}
+                        onClick={() => setConfirmDelete(null)}
+                      >
+                        保留
+                      </Button>
+                      <p className="basis-full text-xs text-muted-foreground">
+                        删除将清除已保存的验密进度和字典快照，原归档不受影响。
+                      </p>
+                    </>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || item.busy}
+                      onClick={() => setConfirmDelete(item.id)}
+                    >
+                      删除断点
+                    </Button>
+                  )}
+                </div>
+              </section>
+            ))}
+          </div>
+        </SheetContent>
+      </Sheet>
+    </>
+  )
+}

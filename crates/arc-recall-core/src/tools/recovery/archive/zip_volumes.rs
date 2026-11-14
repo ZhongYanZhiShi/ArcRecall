@@ -116,7 +116,7 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
     let length = fs::File::open(path)?.read(&mut prefix)?;
     let prefix = &prefix[..length];
     let other_format = prefix.starts_with(LZ4_FRAME_SIGNATURE)
-        || detect_format_at_offset(prefix).is_some_and(|format| format != ArchiveFormat::Zip);
+        || detect_header_format(prefix).is_some_and(|format| format != ArchiveFormat::Zip);
     if numbered && part_number(extension, true) == Some(1) && other_format {
         return Ok(None);
     }

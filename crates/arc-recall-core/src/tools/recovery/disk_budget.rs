@@ -9,6 +9,36 @@ use super::{RecoveryError, ensure_not_cancelled};
 pub const DEFAULT_TASK_MAX_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub const DEFAULT_TASK_MAX_ENTRIES: u64 = 100_000;
 const DISK_RESERVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_EXPANSION_RATIO: u64 = 10_000;
+
+/// Shared by space preflight and every extraction entry point. The configured
+/// task budget may change; the expansion-ratio protection always applies.
+pub fn check_extraction_limits(
+    max_bytes: u64,
+    max_entries: u64,
+    archive_bytes: u64,
+    total_bytes: u64,
+    entry_count: u64,
+) -> Result<(), RecoveryError> {
+    let byte_limit = max_bytes.min(
+        archive_bytes
+            .max(1)
+            .saturating_mul(MAX_ARCHIVE_EXPANSION_RATIO),
+    );
+    if entry_count > max_entries {
+        return Err(RecoveryError::BudgetExceeded(format!(
+            "归档包含 {entry_count} 个条目，超过剩余 {max_entries} 个条目的任务预算。"
+        )));
+    }
+    if total_bytes > byte_limit {
+        return Err(RecoveryError::BudgetExceeded(format!(
+            "归档声明展开后约 {} MiB，超过 {} MiB 的任务预算或展开比例安全上限。",
+            total_bytes / (1024 * 1024),
+            byte_limit / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
 
 /// Shared by root, decoded wrappers and every nested archive in one task.
 pub(super) struct TaskDiskBudget {
