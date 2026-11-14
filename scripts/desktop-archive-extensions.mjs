@@ -184,9 +184,31 @@ export async function verifyArchiveExtensions({
   })
   assert.equal(blockedResult.success, false)
   assert.match(blockedResult.message, /预算|超出|超过|限制/)
+  assert.equal(blockedResult.recursiveMaxDepth, 2)
+  const preview = await invoke("archive_preview", {
+    path: overLimit.outputPath,
+  })
+  await assert.rejects(
+    invoke("archive_action_run", {
+      id: crypto.randomUUID(),
+      request: {
+        path: overLimit.outputPath,
+        selectedPaths: preview.entries.map((entry) => entry.path),
+        outputParent: work,
+      },
+    }),
+    /预算|超出|超过|限制/
+  )
+  await invoke("archive_preview_close", { id: preview.sessionId })
+  await invoke("settings_update", {
+    update: {
+      kind: "extractionLimits",
+      value: { maxGib: 100, maxEntries: 100000, maxDepth: 2 },
+    },
+  })
   // Register/unregister through the real settings UI; debug uses a private registry key.
   await page.getByRole("button", { name: "设置", exact: true }).click()
-  await page.getByRole("tab", { name: "应用", exact: true }).click()
+  await page.getByRole("tab", { name: "常规", exact: true }).click()
   const menu = page.getByLabel("开启 Windows 右键菜单（推荐）")
   await expect(menu).toBeChecked()
   await menu.uncheck()
@@ -196,6 +218,15 @@ export async function verifyArchiveExtensions({
     .toBe(false)
   await page.screenshot({ path: join(evidence, "archive-settings.png") })
   await page.getByRole("button", { name: "解压", exact: true }).click()
+  await page.getByRole("button", { name: "打开解压选项" }).click()
+  await expect(
+    page.getByText("最多 2 层、100 个归档", { exact: true })
+  ).toBeVisible()
+  await page.keyboard.press("Escape")
+  await invoke("plugin:window|close", { label: "main" })
+  await expect
+    .poll(() => invoke("plugin:window|is_visible", { label: "main" }))
+    .toBe(false)
   const secondary = spawn(binary, ["--shell-action", "queue", "--", split], {
     windowsHide: true,
     env: { ...process.env, ARC_RECALL_TEST_DATA_ROOT: data },
@@ -204,12 +235,19 @@ export async function verifyArchiveExtensions({
   const [exit] = await once(secondary, "exit")
   assert.equal(exit, 0)
   await expect
+    .poll(() => invoke("plugin:window|is_visible", { label: "main" }))
+    .toBe(true)
+  await expect
     .poll(async () => (await invoke("desktop_launch_list")).length)
     .toBe(0)
   await expect(
     page.getByRole("region", { name: "批次队列", exact: true })
   ).toContainText("分卷归档")
   for (const action of ["open", "check", "focus"]) {
+    await invoke("plugin:window|close", { label: "main" })
+    await expect
+      .poll(() => invoke("plugin:window|is_visible", { label: "main" }))
+      .toBe(false)
     const extra = spawn(
       binary,
       action === "focus" ? [] : ["--shell-action", action, "--", split],
@@ -220,6 +258,9 @@ export async function verifyArchiveExtensions({
       }
     )
     assert.equal((await once(extra, "exit"))[0], 0)
+    await expect
+      .poll(() => invoke("plugin:window|is_visible", { label: "main" }))
+      .toBe(true)
     await expect
       .poll(async () => (await invoke("desktop_launch_list")).length)
       .toBe(0)

@@ -6,7 +6,7 @@ use std::{
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tauri::{Manager, State};
+use tauri::State;
 static LAST_LAUNCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 #[derive(Serialize, Deserialize, Default)]
@@ -240,9 +240,8 @@ pub(crate) fn desktop_launch_list(
     let mut previous = LAST_LAUNCHES.lock().map_err(|e| e.to_string())?;
     let newly_arrived = ids.iter().any(|id| !previous.contains(id));
     *previous = ids;
-    if newly_arrived && let Some(window) = app.get_webview_window("main") {
-        let _ = window.unminimize();
-        let _ = window.set_focus();
+    if newly_arrived {
+        crate::background::background_show(app)?;
     }
     Ok(requests)
 }
