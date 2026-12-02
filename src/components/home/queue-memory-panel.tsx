@@ -35,7 +35,7 @@ export function QueueMemoryPanel({ disabled }: { disabled: boolean }) {
         ) : null}
       </label>
       <p className="byte-memory-help mt-1 leading-relaxed text-muted-foreground">
-        保存路径、选项和状态，不保存密码。重启后需手动重跑未完成项，进度不恢复；关闭后删除记录。
+        队列只保存路径、选项和状态。重启后需手动重跑未完成项，按需重新输入密码。关闭后清除本机保存的队列。
       </p>
       {journal.restored > 0 ? (
         <p className="mt-1">
@@ -45,7 +45,7 @@ export function QueueMemoryPanel({ disabled }: { disabled: boolean }) {
       ) : null}
       {journal.error ? (
         <div role="alert" className="mt-2 space-y-2 text-destructive">
-          <p>任务记录读写失败：{journal.error}</p>
+          <p>队列记忆读写失败：{journal.error}</p>
           <Button
             size="xs"
             variant="outline"
@@ -54,7 +54,7 @@ export function QueueMemoryPanel({ disabled }: { disabled: boolean }) {
               void recoveryQueueJournal.setEnabled(false).catch(() => {})
             }}
           >
-            关闭记忆并删除记录
+            关闭并清除队列记忆
           </Button>
         </div>
       ) : null}

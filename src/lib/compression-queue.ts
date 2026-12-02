@@ -62,7 +62,11 @@ export function createCompressionQueue(deps: Dependencies) {
         listeners.delete(listener)
       }
     },
-    restore(items: CompressionQueueItem[]) {
+    restore(
+      items: (Omit<CompressionQueueItem, "taskId"> & {
+        taskId?: string | null
+      })[]
+    ) {
       if (snapshot.running || snapshot.items.length)
         throw new Error("当前压缩队列非空，不能覆盖。")
       publish({

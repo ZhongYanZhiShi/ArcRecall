@@ -49,6 +49,24 @@ export function createQueueJournal(
     save: (enabled: boolean, items: JournalItem[]) => Promise<void>
   }
 ) {
+  return createQueueMemory({
+    ...api,
+    capture: () => journalItems(queue.getSnapshot()),
+    restore: (items) =>
+      queue.restore(
+        items.map((item) => ({ ...item, task: null, error: null }))
+      ),
+    subscribe: queue.subscribe,
+  })
+}
+
+export function createQueueMemory<Item>(adapter: {
+  capture: () => Item[]
+  restore: (items: Item[]) => void
+  subscribe: (listener: () => void) => () => void
+  load: () => Promise<{ enabled: boolean; items: Item[] }>
+  save: (enabled: boolean, items: Item[]) => Promise<void>
+}) {
   let state = {
     ready: false,
     enabled: false,
@@ -57,6 +75,7 @@ export function createQueueJournal(
     error: null as string | null,
   }
   let initialization: Promise<void> | undefined
+  let transition: Promise<void> | undefined
   let writes = Promise.resolve()
   let previous = ""
   const listeners = new Set<() => void>()
@@ -64,13 +83,11 @@ export function createQueueJournal(
     state = { ...state, ...update }
     listeners.forEach((listener) => listener())
   }
-  const save = (enabled: boolean) => {
-    const items = journalItems(queue.getSnapshot())
-    const serialized = JSON.stringify(items)
+  const save = (enabled: boolean, items: Item[], serialized: string) => {
     previous = serialized
-    publish({ saving: true })
-    const next = writes.catch(() => {}).then(() => api.save(enabled, items))
+    const next = writes.catch(() => {}).then(() => adapter.save(enabled, items))
     writes = next
+    publish({ saving: true })
     void next.then(
       () => {
         if (writes === next) publish({ saving: false, error: null })
@@ -81,14 +98,27 @@ export function createQueueJournal(
     )
     return next
   }
-  queue.subscribe(() => {
-    if (
-      state.ready &&
-      state.enabled &&
-      previous !== JSON.stringify(journalItems(queue.getSnapshot()))
-    )
-      void save(true).catch(() => {})
-  })
+  const saveChanges = () => {
+    const items = adapter.capture()
+    const serialized = JSON.stringify(items)
+    if (serialized !== previous) return save(true, items, serialized)
+  }
+  const onQueueChange = () => {
+    if (state.ready && state.enabled) void saveChanges()?.catch(() => {})
+  }
+  adapter.subscribe(onQueueChange)
+
+  async function changePreference(enabled: boolean) {
+    const items = adapter.capture()
+    await save(enabled, items, JSON.stringify(items))
+    publish({ enabled, restored: enabled ? state.restored : 0 })
+    // Queue edits can arrive during both the first write and any catch-up write.
+    while (enabled) {
+      const pending = saveChanges()
+      if (!pending) break
+      await pending
+    }
+  }
   return {
     getSnapshot: () => state,
     subscribe(listener: () => void) {
@@ -98,18 +128,11 @@ export function createQueueJournal(
       }
     },
     initialize() {
-      initialization ??= api
+      initialization ??= adapter
         .load()
         .then((journal) => {
-          if (journal.enabled)
-            queue.restore(
-              journal.items.map((item) => ({
-                ...item,
-                task: null,
-                error: null,
-              }))
-            )
-          previous = JSON.stringify(journalItems(queue.getSnapshot()))
+          if (journal.enabled) adapter.restore(journal.items)
+          previous = JSON.stringify(adapter.capture())
           publish({
             enabled: journal.enabled,
             restored: journal.items.length,
@@ -122,28 +145,21 @@ export function createQueueJournal(
       return initialization
     },
     async setEnabled(enabled: boolean) {
+      while (transition) await transition.catch(() => {})
       if (!state.ready) return
-      // Serialize the preference transition with checkpoints. While it is in flight,
-      // a queue notification must not re-create a file that is being disabled.
       publish({ ready: false })
+      transition = changePreference(enabled)
       try {
-        await save(enabled)
-        publish({
-          enabled,
-          error: null,
-          restored: enabled ? state.restored : 0,
-        })
-        if (
-          enabled &&
-          previous !== JSON.stringify(journalItems(queue.getSnapshot()))
-        )
-          await save(true)
+        await transition
       } finally {
+        transition = undefined
         publish({ ready: true })
+        onQueueChange()
       }
     },
     async flush() {
       await initialization
+      if (transition) await transition
       if (!state.enabled) return false
       await writes
       return true

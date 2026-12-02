@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { createCompressionQueue } from "../src/lib/compression-queue.ts"
+import { sourceHarness } from "./helpers/source-harness.mjs"
 
 const request = (name) => ({
   sources: [`C:/资料/${name}`],
@@ -22,6 +23,80 @@ const deferred = () => {
   })
   return { promise, resolve }
 }
+
+test("开启队列记忆时的重排和连续移除会保存，关闭期间的修改不会重新创建记录", async () => {
+  let stored = { enabled: false, items: [] }
+  const saves = []
+  const first = deferred(),
+    second = deferred(),
+    disabling = deferred()
+  const firstEntered = deferred(),
+    secondEntered = deferred(),
+    disableEntered = deferred()
+  function openSession() {
+    return sourceHarness({
+      "@/lib/runtime": { isDesktopRuntime: () => true },
+      "@/lib/compression": {},
+      "@tauri-apps/api/core": {
+        invoke: async (command, args) => {
+          if (command === "compression_queue_load")
+            return structuredClone(stored)
+          assert.equal(command, "compression_queue_save")
+          saves.push(args)
+          if (saves.length === 1) {
+            firstEntered.resolve()
+            await first.promise
+          } else if (saves.length === 2) {
+            secondEntered.resolve()
+            await second.promise
+          } else if (!args.enabled) {
+            disableEntered.resolve()
+            await disabling.promise
+          }
+          stored = {
+            enabled: args.enabled,
+            items: args.enabled ? structuredClone(args.items) : [],
+          }
+        },
+      },
+    }).load("src/lib/compression-queue-session.ts")
+  }
+
+  const { compressionQueue: queue, compressionQueueMemory: memory } =
+    openSession()
+  await memory.initialize()
+  queue.add([request("文档"), request("照片"), request("音频")], true)
+  const [documents, photos, audio] = queue.getSnapshot().items
+  const enabling = memory.setEnabled(true)
+  await firstEntered.promise
+  queue.move(audio.id, -1)
+  first.resolve()
+  await secondEntered.promise
+  assert.deepEqual(
+    saves[1].items.map((item) => item.id),
+    [documents.id, audio.id, photos.id]
+  )
+  queue.remove(documents.id)
+  queue.remove(photos.id)
+  second.resolve()
+  await enabling
+  const reopened = openSession()
+  await reopened.compressionQueueMemory.initialize()
+  assert.deepEqual(
+    reopened.compressionQueue
+      .getSnapshot()
+      .items.map((item) => item.request.baseName),
+    ["音频"]
+  )
+  const turningOff = memory.setEnabled(false)
+  await disableEntered.promise
+  queue.remove(audio.id)
+  disabling.resolve()
+  await turningOff
+  assert.equal(await memory.flush(), false)
+  assert.equal(saves.at(-1).enabled, false)
+  assert.deepEqual(stored, { enabled: false, items: [] })
+})
 
 test("批量压缩顺序可调整，启动失败继续后续项，快照排除密码", async () => {
   const starts = []
