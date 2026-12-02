@@ -275,11 +275,7 @@ export function RecoveryTaskResult({
               <p className="text-xs text-muted-foreground">
                 本次补扫不限制扫描文件数，文件较多时可能需要更长时间。
               </p>
-              {onRescan ? (
-                <Button size="sm" onClick={onRescan}>
-                  继续扫描剩余目录
-                </Button>
-              ) : (
+              {!onRescan && (
                 <p className="text-muted-foreground">
                   补扫入口适用于当前会话中最近完成的任务，其他任务的目录可在详细过程中打开。
                 </p>
@@ -293,72 +289,77 @@ export function RecoveryTaskResult({
             onRetryArchives={onRetryArchives}
           />
         </div>
-        <div className="byte-result-actions">
-          {task.recoveredPassword != null ? (
-            <div className="byte-result-password flex items-center gap-2">
-              <code className="max-w-full truncate rounded bg-muted px-2 py-1 text-xs">
-                {showPassword ? task.recoveredPassword : "••••••••"}
-              </code>
+      </div>
+      <div className="byte-result-actions">
+        {task.completed && skippedDirectories.length > 0 && onRescan ? (
+          <Button size="sm" onClick={onRescan}>
+            继续扫描剩余目录
+          </Button>
+        ) : null}
+        {task.recoveredPassword != null ? (
+          <div className="byte-result-password flex items-center gap-2">
+            <code className="max-w-full truncate rounded bg-muted px-2 py-1 text-xs">
+              {showPassword ? task.recoveredPassword : "••••••••"}
+            </code>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              onClick={onTogglePassword}
+              aria-label={showPassword ? "隐藏恢复密码" : "显示恢复密码"}
+            >
+              {showPassword ? (
+                <EyeOff className="size-3.5" />
+              ) : (
+                <Eye className="size-3.5" />
+              )}
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              onClick={onCopyPassword}
+              aria-label={passwordCopied ? "恢复密码已复制" : "复制恢复密码"}
+            >
+              {passwordCopied ? (
+                <Check className="size-3.5 text-success-foreground" />
+              ) : (
+                <Copy className="size-3.5" />
+              )}
+            </Button>
+          </div>
+        ) : null}
+        {task.success || task.rootExtractionCompleted ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {!task.running &&
+            task.contentDirectories?.length === 1 &&
+            task.contentDirectories[0] !== task.outputDirectory ? (
               <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={onTogglePassword}
-                aria-label={showPassword ? "隐藏恢复密码" : "显示恢复密码"}
-              >
-                {showPassword ? (
-                  <EyeOff className="size-3.5" />
-                ) : (
-                  <Eye className="size-3.5" />
-                )}
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={onCopyPassword}
-                aria-label={passwordCopied ? "恢复密码已复制" : "复制恢复密码"}
-              >
-                {passwordCopied ? (
-                  <Check className="size-3.5 text-success-foreground" />
-                ) : (
-                  <Copy className="size-3.5" />
-                )}
-              </Button>
-            </div>
-          ) : null}
-          {task.success || task.rootExtractionCompleted ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {!task.running &&
-              task.contentDirectories?.length === 1 &&
-              task.contentDirectories[0] !== task.outputDirectory ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  title={pathForDisplay(task.contentDirectories[0])}
-                  onClick={() => onOpenDirectory(task.contentDirectories![0])}
-                >
-                  打开内层内容目录
-                </Button>
-              ) : null}
-              <Button
-                variant={incompleteScan ? "outline" : "default"}
                 size="sm"
-                className="shrink-0"
-                onClick={onOpenOutput}
-                title={pathForDisplay(task.outputDirectory)}
+                variant="outline"
+                title={pathForDisplay(task.contentDirectories[0])}
+                onClick={() => onOpenDirectory(task.contentDirectories![0])}
               >
-                <PackageOpen data-icon="inline-start" />
-                打开解压文件夹
+                打开内层内容目录
               </Button>
-            </div>
-          ) : null}
-          {task.completed ? (
-            <RecoveryReportExport
-              key={`report:${task.taskId}`}
-              task={task}
-              onOpenDirectory={onOpenDirectory}
-            />
-          ) : null}
-        </div>
+            ) : null}
+            <Button
+              variant={incompleteScan ? "outline" : "default"}
+              size="sm"
+              className="shrink-0"
+              onClick={onOpenOutput}
+              title={pathForDisplay(task.outputDirectory)}
+            >
+              <PackageOpen data-icon="inline-start" />
+              打开解压文件夹
+            </Button>
+          </div>
+        ) : null}
+        {task.completed ? (
+          <RecoveryReportExport
+            key={`report:${task.taskId}`}
+            task={task}
+            onOpenDirectory={onOpenDirectory}
+          />
+        ) : null}
       </div>
     </div>
   )

@@ -48,6 +48,7 @@ for (const theme of ["light", "dark"])
   for (const [width, height] of [
     [1280, 800],
     [960, 640],
+    [640, 426],
     [1920, 1080],
   ]) {
     test(`完成补扫结果在首屏完整显示，无多余滚动（${theme} ${width}）`, async ({
@@ -58,6 +59,16 @@ for (const theme of ["light", "dark"])
         ...task,
         scannedFileCount: 144,
         elapsedMs: 40000,
+        archiveTree: [
+          {
+            path: task.archivePath,
+            parent: null,
+            output: task.outputDirectory,
+            state: "success",
+            message: "",
+          },
+        ],
+        contentDirectories: [`${task.outputDirectory}/内层目录`],
         skippedScanDirectories: Array.from(
           { length: 21 },
           (_, i) => `C:/fixtures/output/待扫描目录${i}`
@@ -77,7 +88,10 @@ for (const theme of ["light", "dark"])
       })
       await expect(
         page.getByRole("button", { name: "继续扫描剩余目录", exact: true })
-      ).toBeInViewport()
+      ).toBeInViewport({ ratio: 1 })
+      await expect(
+        page.getByRole("button", { name: "打开解压文件夹", exact: true })
+      ).toBeInViewport({ ratio: 1 })
       await expect(
         page.getByRole("button", { name: "打开解压选项", exact: true })
       ).toBeInViewport({ ratio: 1 })
@@ -90,6 +104,10 @@ for (const theme of ["light", "dark"])
           path: `${process.env.UI_COMPLETION_SHOTS}/${theme}-${width}.png`,
         })
       }
+      const details = content.getByRole("button", { name: /^详细过程/ })
+      await details.scrollIntoViewIfNeeded()
+      await expect(details).toBeInViewport({ ratio: 1 })
+      expect(await content.evaluate((el) => el.scrollTop)).toBe(0)
     })
   }
 
