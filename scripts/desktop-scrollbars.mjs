@@ -172,13 +172,18 @@ export async function verifyScrollbars({ page, invoke, root, evidence }) {
         await textarea.fill("")
         await button("关闭").click()
         await nav("设置")
-        await page.getByRole("tab", { name: "解密引擎", exact: true }).click()
-        await button("解压行为").click()
+        await page.getByRole("tab", { name: "解压与解密", exact: true }).click()
+        await button("引擎管理").click()
+        const engineDialog = page.getByRole("dialog", { name: "引擎管理" })
         await exercise(
           "settings-drawer",
-          page.getByRole("dialog").locator(".workbench-details-body")
+          engineDialog.locator(".workbench-details-body")
         )
-        await expect(button("保存上限")).toBeInViewport({ ratio: 1 })
+        await expect(
+          engineDialog
+            .locator('[data-slot="workbench-details-footer"]')
+            .getByRole("button")
+        ).toBeInViewport({ ratio: 1 })
         await button("关闭").click()
         console.log("DONE " + JSON.stringify(context))
         await writeFile(

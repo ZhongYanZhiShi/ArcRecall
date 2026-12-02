@@ -1,7 +1,7 @@
 // Real Windows Tauri + WebView2 + Rust IPC + 7-Zip. No mocked native commands.
 // CDP setup follows https://playwright.dev/docs/webview2 .
 import assert from "node:assert/strict"
-import { spawn, spawnSync } from "node:child_process"
+import { spawnSync } from "node:child_process"
 import { once } from "node:events"
 import {
   mkdtemp,
@@ -16,9 +16,42 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
-import { createServer } from "node:net"
 import { createServer as createHttpServer } from "node:http"
-import { chromium, expect } from "@playwright/test"
+import { expect } from "@playwright/test"
+import { setTimeout as delay } from "node:timers/promises"
+import { createDesktopSession } from "./desktop-session.mjs"
+import { verifyArchiveExtensions } from "./desktop-archive-extensions.mjs"
+import { verifyBackground } from "./desktop-background.mjs"
+import {
+  verifyBackgroundSettings,
+  verifyBackgroundRestart,
+} from "./desktop-background-settings.mjs"
+import { verifyBatchCompression } from "./desktop-batch-compression.mjs"
+import { verifyBatchWorkflows } from "./desktop-batch-workflows.mjs"
+import {
+  prepareCheckpoints,
+  verifyCheckpointRestart,
+} from "./desktop-checkpoints.mjs"
+import { verifyCompressionPresets } from "./desktop-compression-presets.mjs"
+import {
+  verifyDataManagement,
+  verifyAutomaticBackupRestart,
+} from "./desktop-data-management.mjs"
+import { verifyDuplicates } from "./desktop-duplicates.mjs"
+import { verifyAdditionalFormats } from "./desktop-additional-formats.mjs"
+import { verifyIndexedPreview } from "./desktop-preview-index.mjs"
+import { verifyImprovements } from "./desktop-improvements.mjs"
+import { verifyNativeLifecycle } from "./desktop-lifecycle.mjs"
+import { verifyNativePerformance } from "./desktop-performance.mjs"
+import { verifyKeyboardFocus } from "./desktop-focus.mjs"
+import { verifyScrollbars } from "./desktop-scrollbars.mjs"
+import { verifyTitlebar } from "./desktop-titlebar.mjs"
+import { verifyWorkflows } from "./desktop-workflows.mjs"
+import { verifyPlanning } from "./desktop-planning.mjs"
+import {
+  verifyUnifiedData,
+  stageInterruptedRestore,
+} from "./desktop-unified-data.mjs"
 
 if (process.platform !== "win32")
   throw new Error("This suite requires Windows and WebView2.")
@@ -76,85 +109,35 @@ assert.equal(created.status, 0, created.stderr)
 await copyFile(archive, pending)
 await copyFile(archive, changed)
 
-let child, browser, page
-let motionWindowHandle = null
-const errors = []
-const delay = (ms) => new Promise((done) => setTimeout(done, ms))
-const invoke = (command, args = {}) =>
-  page.evaluate(
-    ({ command, args }) => window.__TAURI_INTERNALS__.invoke(command, args),
-    { command, args }
-  )
-async function launch() {
-  motionWindowHandle = null
-  let startupOutput = ""
-  const server = createServer().listen(0, "127.0.0.1")
-  await once(server, "listening")
-  const port = server.address().port
-  await new Promise((done) => server.close(done))
-  child = spawn(binary, [], {
-    windowsHide: true,
-    env: {
-      ...process.env,
-      ARC_RECALL_TEST_DATA_ROOT: data,
-      WEBVIEW2_USER_DATA_FOLDER: join(root, `webview-${port}`),
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port}`,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-  })
-  const captureStartup = (chunk) => {
-    startupOutput = (startupOutput + chunk.toString()).slice(-16 * 1024)
-  }
-  child.stdout.on("data", captureStartup)
-  child.stderr.on("data", captureStartup)
-  child.on("error", (error) => errors.push(error.message))
-  let ready = false
-  // Cold hosted Windows images can take longer to initialize WebView2.
-  for (let i = 0; i < 450; i++) {
-    if (child.exitCode !== null)
-      throw new Error(`Desktop exited: ${child.exitCode}\n${startupOutput}`)
-    try {
-      ready = (await fetch(`http://127.0.0.1:${port}/json/version`)).ok
-    } catch {
-      /* WebView startup */
-    }
-    if (ready) break
-    await delay(200)
-  }
-  if (!ready) {
-    await writeFile(join(evidence, "startup-failure.txt"), startupOutput)
-    const diagnostics = spawnSync(
-      "powershell.exe",
-      [
-        "-NoProfile",
-        "-Command",
-        `Get-Process -Id ${child.pid} | Select-Object ProcessName,Responding,MainWindowTitle,MainWindowHandle | ConvertTo-Json; Get-CimInstance Win32_Process -Filter 'ParentProcessId = ${child.pid}' | Select-Object Name,ProcessId,CommandLine | ConvertTo-Json`,
-      ],
-      { windowsHide: true, encoding: "utf8", timeout: 10_000 }
-    )
-    await writeFile(
-      join(evidence, "startup-processes.txt"),
-      `${diagnostics.stdout ?? ""}\n${diagnostics.stderr ?? ""}`
-    )
-  }
-  assert.ok(
-    ready,
-    `WebView2 CDP did not start within 90 seconds\n${startupOutput}`
-  )
-  browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`)
-  const context = browser.contexts()[0]
-  page =
-    context
-      .pages()
-      .find((candidate) => /tauri|localhost/.test(candidate.url())) ??
-    context.pages()[0] ??
-    (await context.waitForEvent("page"))
-  assert.ok(
-    !/^https?:\/\/(localhost|127\.0\.0\.1):3000(?:\/|$)/.test(page.url()),
-    "Desktop acceptance requires an embedded frontend: rebuild with --features tauri/custom-protocol after cargo test, or point ARC_RECALL_TEST_BINARY to an isolated acceptance binary."
-  )
-  page.on("pageerror", (error) => errors.push(error.message))
-  await page.waitForFunction(() => Boolean(window.__TAURI_INTERNALS__?.invoke))
+const desktop = createDesktopSession({
+  binary,
+  root,
+  data,
+  evidence,
+  onReady: prepareWorkbench,
+})
+const { invoke, restart, close } = desktop
+const context = {
+  get page() {
+    return desktop.page
+  },
+  get child() {
+    return desktop.child
+  },
+  invoke,
+  restart,
+  close,
+  pastePaths,
+  root,
+  data,
+  evidence,
+  binary,
+  sevenZip,
+  archive,
+  password,
+}
+
+async function prepareWorkbench(page) {
   if (process.argv.includes("--archive-extensions-only")) {
     const welcome = page.getByRole("dialog", {
       name: "欢迎使用 ArcRecall · 推荐设置",
@@ -198,36 +181,10 @@ async function launch() {
   await page.getByRole("button", { name: "打开解压选项" }).click()
   await expect(page.getByLabel("记住任务队列")).toBeEnabled({ timeout: 30_000 })
   await page.keyboard.press("Escape")
-  const info = await invoke("database_info")
-  assert.equal(
-    resolve(info.rootPath),
-    resolve(data),
-    "Refusing to test against a non-isolated data root"
-  )
 }
-async function close(requireGraceful = true) {
-  if (!child) return
-  const exit = once(child, "exit")
-  // Use the same graceful exit handler as the tray menu; closing now hides.
-  await invoke("background_exit").catch(() => {})
-  await Promise.race([exit, delay(8000)])
-  const forced = child.exitCode === null
-  if (forced) {
-    spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-      windowsHide: true,
-      stdio: "ignore",
-    })
-    await exit
-  }
-  await browser?.close().catch(() => {})
-  child = null
-  browser = null
-  page = null
-  if (requireGraceful)
-    assert.equal(forced, false, "Desktop did not finish graceful shutdown")
-}
+
 async function pastePaths(paths) {
-  await page.evaluate((paths) => {
+  await desktop.page.evaluate((paths) => {
     const clipboardData = new DataTransfer()
     clipboardData.setData("text/plain", paths.join("\n"))
     window.dispatchEvent(
@@ -241,6 +198,7 @@ async function pastePaths(paths) {
 }
 
 async function verifyAiFileReference() {
+  let page = desktop.page
   // Recreate locators against the current WebView after each native restart.
   const aiOptions = () =>
     page.getByRole("dialog", { name: "AI 命名选项", exact: true })
@@ -460,8 +418,7 @@ async function verifyAiFileReference() {
       await readFile(join(data, "settings.json"), "utf8")
     )
     assert.deepEqual(savedSettings.compressionNaming, preferences)
-    await close()
-    await launch()
+    page = await restart()
     assert.deepEqual(
       (await invoke("settings_get")).compressionNaming,
       preferences
@@ -510,8 +467,7 @@ async function verifyAiFileReference() {
     await expect
       .poll(async () => (await invoke("settings_get")).compressionNaming)
       .toEqual(disabledPreferences)
-    await close()
-    await launch()
+    page = await restart()
     await page.getByRole("button", { name: "压缩", exact: true }).click()
     await page
       .getByRole("switch", { name: "完成后打开", exact: true })
@@ -602,448 +558,166 @@ async function verifyAiFileReference() {
   }
 }
 
-if (process.argv.includes("--background-only")) {
-  try {
-    await launch()
-    const { verifyBackground } = await import("./desktop-background.mjs")
-    await verifyBackground({
-      invoke,
-      getPage: () => page,
-      root,
-      data,
-      evidence,
-      sevenZip,
-      close,
-      launch,
-    })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Background evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--archive-extensions-only")) {
-  try {
-    await launch()
-    const { verifyArchiveExtensions } =
-      await import("./desktop-archive-extensions.mjs")
-    await verifyArchiveExtensions({
-      invoke,
-      getPage: () => page,
-      data,
-      evidence,
-      binary,
-      archive,
-      password,
-      close,
-      launch,
-      pastePaths,
-    })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Archive extension evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--improvements-only")) {
-  try {
-    await launch()
-    const { verifyImprovements } = await import("./desktop-improvements.mjs")
-    await verifyImprovements({
-      page,
-      invoke,
-      pastePaths,
-      archive,
-      data,
-      evidence,
-    })
-    await close()
-    await launch()
+const scenarios = {
+  "--background-only": verifyBackground,
+  "--archive-extensions-only": verifyArchiveExtensions,
+  "--improvements-only": async () => {
+    await verifyImprovements(context)
+    await restart()
     assert.equal(
       (await invoke("settings_get")).recovery.scanMaxFilesPerDirectory,
       0
     )
     await invoke("data_backup")
-    assert.deepEqual(errors, [])
     console.log(
       "PASS: real close and restart completes with an unfinished browser import session"
     )
-  } finally {
-    await close(false)
-  }
-  console.log(`Improvement evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--batch-compression-only")) {
-  try {
-    await launch()
-    const { verifyBatchCompression } =
-      await import("./desktop-batch-compression.mjs")
-    await verifyBatchCompression({ invoke, page, data, evidence })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Batch compression evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--compression-presets-only")) {
-  try {
-    await launch()
-    const { verifyCompressionPresets } =
-      await import("./desktop-compression-presets.mjs")
-    const preset = await verifyCompressionPresets({
-      invoke,
-      page,
-      data,
-      evidence,
-      password,
-    })
-    await close()
-    await launch()
+  },
+  "--batch-compression-only": verifyBatchCompression,
+  "--compression-presets-only": async () => {
+    const preset = await verifyCompressionPresets(context)
+    await restart()
     assert.deepEqual(await invoke("compression_presets_list"), [preset])
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Compression preset evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--data-management-only")) {
-  try {
-    await launch()
-    const { verifyDataManagement, verifyAutomaticBackupRestart } =
-      await import("./desktop-data-management.mjs")
-    const policy = await verifyDataManagement({
-      invoke,
-      page,
-      archive,
-      password,
-      data,
-      evidence,
-    })
-    await close()
-    await launch()
+  },
+  "--data-management-only": async () => {
+    const policy = await verifyDataManagement(context)
+    await restart()
     await verifyAutomaticBackupRestart({ invoke, policy })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Data management evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--checkpoints-only")) {
-  try {
-    await launch()
-    const { prepareCheckpoints, verifyCheckpointRestart } =
-      await import("./desktop-checkpoints.mjs")
-    const fixture = await prepareCheckpoints({
-      invoke,
-      archive,
-      password,
-      data,
-    })
-    await close()
-    await launch()
+  },
+  "--checkpoints-only": async () => {
+    const fixture = await prepareCheckpoints(context)
+    const page = await restart()
     await verifyCheckpointRestart({ invoke, page, evidence, fixture })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Checkpoint evidence: ${evidence}`)
-  process.exit(0)
+  },
+  "--additional-formats-only": verifyAdditionalFormats,
+  "--background-settings-only": async () => {
+    await verifyBackgroundSettings(context)
+    await restart()
+    await verifyBackgroundRestart(context)
+  },
+  "--duplicates-only": verifyDuplicates,
+  "--preview-index-only": verifyIndexedPreview,
+  "--workflows-only": verifyWorkflowRestart,
+  "--titlebar-only": verifyTitlebar,
+  "--focus-only": verifyKeyboardFocus,
+  "--scrollbars-only": verifyScrollbars,
+  "--completion-layout-only": verifyLayouts,
+  "--performance-only": verifyNativePerformance,
+  "--lifecycle-only": verifyNativeLifecycle,
+  "--history-only": verifyHistory,
 }
 
-if (process.argv.includes("--additional-formats-only")) {
-  try {
-    await launch()
-    const { verifyAdditionalFormats } =
-      await import("./desktop-additional-formats.mjs")
-    await verifyAdditionalFormats({
-      invoke,
-      page,
-      archive,
-      password,
-      data,
-      evidence,
-      sevenZip,
-    })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Additional formats evidence: ${evidence}`)
-  process.exit(0)
+const selected = Object.keys(scenarios).find((flag) =>
+  process.argv.includes(flag)
+)
+const verify = scenarios[selected] ?? verifyDefault
+const failureScreenshot =
+  selected === "--lifecycle-only"
+    ? "lifecycle-failure.png"
+    : selected === "--history-only"
+      ? "native-history-failure.png"
+      : "failure.png"
+try {
+  await desktop.run(() => verify(context), failureScreenshot)
+  console.log(`Desktop evidence: ${evidence}`)
+} finally {
+  console.log(`Isolated test data: ${root}`)
 }
 
-if (process.argv.includes("--background-settings-only")) {
-  try {
-    await launch()
-    const { verifyBackgroundSettings, verifyBackgroundRestart } =
-      await import("./desktop-background-settings.mjs")
-    await verifyBackgroundSettings({ invoke, page, data, evidence })
-    await close()
-    await launch()
-    await verifyBackgroundRestart({ invoke, page })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Background settings evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--duplicates-only")) {
-  try {
-    await launch()
-    const { verifyDuplicates } = await import("./desktop-duplicates.mjs")
-    await verifyDuplicates({ invoke, page, archive, password, data, evidence })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Duplicate check evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--preview-index-only")) {
-  try {
-    await launch()
-    const { verifyIndexedPreview } = await import("./desktop-preview-index.mjs")
-    await verifyIndexedPreview({ invoke, page, data, evidence, sevenZip })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-  }
-  console.log(`Full index evidence: ${evidence}`)
-  process.exit(0)
-}
-
-if (process.argv.includes("--workflows-only")) {
-  try {
-    await launch()
-    const { verifyWorkflows } = await import("./desktop-workflows.mjs")
-    await verifyWorkflows({ invoke, page, archive, password, data, evidence })
-    const { verifyPlanning } = await import("./desktop-planning.mjs")
-    await verifyPlanning({ invoke, page, archive, data, evidence })
-    const { verifyBatchWorkflows } =
-      await import("./desktop-batch-workflows.mjs")
-    await verifyBatchWorkflows({
-      invoke,
-      page,
-      archive,
-      password,
-      data,
-      evidence,
-    })
-    const { verifyUnifiedData, stageInterruptedRestore } =
-      await import("./desktop-unified-data.mjs")
-    await verifyUnifiedData({ invoke, page, data, evidence, password })
-    const presets = await invoke("processing_presets_list")
-    const before = await invoke("task_records_list", {
-      skip: 0,
-      failedOnly: false,
-    })
-    const queueBeforeRestart = await invoke("recovery_queue_load")
-    assert.equal(queueBeforeRestart.enabled, true)
-    assert.equal(queueBeforeRestart.items.length, 2)
-    assert.ok(
-      queueBeforeRestart.items.every(
-        (item) =>
-          item.state === "success" && item.options?.openWhenDone === false
-      )
+async function verifyWorkflowRestart() {
+  await verifyWorkflows(context)
+  await verifyPlanning(context)
+  await verifyBatchWorkflows(context)
+  await verifyUnifiedData(context)
+  const presets = await invoke("processing_presets_list")
+  const before = await invoke("task_records_list", {
+    skip: 0,
+    failedOnly: false,
+  })
+  const queueBeforeRestart = await invoke("recovery_queue_load")
+  assert.equal(queueBeforeRestart.enabled, true)
+  assert.equal(queueBeforeRestart.items.length, 2)
+  assert.ok(
+    queueBeforeRestart.items.every(
+      (item) => item.state === "success" && item.options?.openWhenDone === false
     )
-    const expectedSettings = await stageInterruptedRestore({ invoke, data })
-    await close()
-    await launch()
-    assert.deepEqual(await invoke("settings_get"), expectedSettings)
-    console.log(
-      "PASS: native startup rolls back interrupted unified restore before exposing data"
-    )
-    assert.deepEqual(await invoke("processing_presets_list"), presets)
-    assert.deepEqual(
-      await invoke("task_records_list", { skip: 0, failedOnly: false }),
-      before
-    )
-    assert.deepEqual(await invoke("recovery_queue_load"), queueBeforeRestart)
-    const restoredQueue = page.getByRole("region", {
-      name: "批次队列",
-      exact: true,
-    })
-    await expect(restoredQueue.getByRole("listitem")).toHaveCount(2)
-    await expect(restoredQueue.getByRole("listitem").first()).toContainText(
-      "加密归档.dll"
-    )
-    await expect(restoredQueue.getByRole("listitem").last()).toContainText(
-      "普通归档.7z"
-    )
-    await expect(
-      restoredQueue.getByRole("button", { name: "暂无待处理任务", exact: true })
-    ).toBeDisabled()
-    await page.screenshot({
-      path: join(evidence, "native-queue-restored.png"),
-      animations: "disabled",
-    })
-    console.log(
-      "PASS: native restart preserves queue order, completed states and preset openWhenDone options"
-    )
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
-  }
-  process.exit(0)
+  )
+  const expectedSettings = await stageInterruptedRestore({ invoke, data })
+  const page = await restart()
+  assert.deepEqual(await invoke("settings_get"), expectedSettings)
+  console.log(
+    "PASS: native startup rolls back interrupted unified restore before exposing data"
+  )
+  assert.deepEqual(await invoke("processing_presets_list"), presets)
+  assert.deepEqual(
+    await invoke("task_records_list", { skip: 0, failedOnly: false }),
+    before
+  )
+  assert.deepEqual(await invoke("recovery_queue_load"), queueBeforeRestart)
+  const restoredQueue = page.getByRole("region", {
+    name: "批次队列",
+    exact: true,
+  })
+  await expect(restoredQueue.getByRole("listitem")).toHaveCount(2)
+  await expect(restoredQueue.getByRole("listitem").first()).toContainText(
+    "加密归档.dll"
+  )
+  await expect(restoredQueue.getByRole("listitem").last()).toContainText(
+    "普通归档.7z"
+  )
+  await expect(
+    restoredQueue.getByRole("button", { name: "暂无待处理任务", exact: true })
+  ).toBeDisabled()
+  await page.screenshot({
+    path: join(evidence, "native-queue-restored.png"),
+    animations: "disabled",
+  })
+  console.log(
+    "PASS: native restart preserves queue order, completed states and preset openWhenDone options"
+  )
 }
 
-// A focused acceptance path uses the same isolated WebView and real IPC setup.
-if (process.argv.includes("--titlebar-only")) {
-  try {
-    await launch()
-    const { verifyTitlebar } = await import("./desktop-titlebar.mjs")
-    await verifyTitlebar({ page, invoke, evidence, child })
-    assert.deepEqual(errors, [])
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
-  }
-  process.exit(0)
-}
-
-if (process.argv.includes("--focus-only")) {
-  try {
-    await launch()
-    const { verifyKeyboardFocus } = await import("./desktop-focus.mjs")
-    await verifyKeyboardFocus({ page, invoke, evidence })
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
-  }
-  process.exit(0)
-}
-
-if (process.argv.includes("--scrollbars-only")) {
-  try {
-    await launch()
-    const { verifyScrollbars } = await import("./desktop-scrollbars.mjs")
-    await verifyScrollbars({ page, invoke, root, evidence })
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
-  }
-  process.exit(0)
-}
-
-if (process.argv.includes("--completion-layout-only")) {
-  try {
-    await launch()
-    const { verifyCompletionLayout } =
-      await import("./desktop-completion-layout.mjs")
-    let stress
-    if (process.argv.includes("--long-content")) {
-      const { seedLongContent } = await import("./desktop-long-content.mjs")
-      stress = await seedLongContent({
-        page,
-        invoke,
-        root,
-        evidence,
-        sevenZip,
-        historyCount: process.argv.includes("--full-text") ? 1 : 16,
-      })
-    }
-    await verifyCompletionLayout({
+async function verifyLayouts({ page }) {
+  const { verifyCompletionLayout } =
+    await import("./desktop-completion-layout.mjs")
+  let stress
+  if (process.argv.includes("--long-content")) {
+    const { seedLongContent } = await import("./desktop-long-content.mjs")
+    stress = await seedLongContent({
       page,
       invoke,
       root,
       evidence,
       sevenZip,
-      stress,
+      historyCount: process.argv.includes("--full-text") ? 1 : 16,
     })
-    if (process.argv.includes("--full-text")) {
-      const { verifyFullText } = await import("./desktop-full-text.mjs")
-      await verifyFullText({ page, invoke, root, evidence, stress })
-    }
-    if (process.argv.includes("--all-pages")) {
-      const { verifyAllPageLayouts } = await import("./desktop-all-layouts.mjs")
-      await verifyAllPageLayouts({ page, invoke, evidence, stress })
-    }
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
   }
-  process.exit(0)
+  await verifyCompletionLayout({
+    page,
+    invoke,
+    root,
+    evidence,
+    sevenZip,
+    stress,
+  })
+  if (process.argv.includes("--full-text")) {
+    const { verifyFullText } = await import("./desktop-full-text.mjs")
+    await verifyFullText({ page, invoke, root, evidence, stress })
+  }
+  if (process.argv.includes("--all-pages")) {
+    const { verifyAllPageLayouts } = await import("./desktop-all-layouts.mjs")
+    await verifyAllPageLayouts({ page, invoke, evidence, stress })
+  }
 }
 
-if (process.argv.includes("--performance-only")) {
-  try {
-    await launch()
-    const { verifyNativePerformance } =
-      await import("./desktop-performance.mjs")
-    await verifyNativePerformance({
-      page,
-      invoke,
-      root,
-      evidence,
-      sevenZip,
-      errors,
-    })
-  } finally {
-    await close()
-    console.log(`Isolated performance test data: ${root}`)
-  }
-  process.exit(0)
-}
-
-if (process.argv.includes("--lifecycle-only")) {
-  try {
-    await launch()
-    const { verifyNativeLifecycle } = await import("./desktop-lifecycle.mjs")
-    await verifyNativeLifecycle({
-      page,
-      invoke,
-      pastePaths,
-      root,
-      data,
-      evidence,
-      sevenZip,
-      close,
-      errors,
-    })
-  } catch (error) {
-    if (page) {
-      console.error(
-        await page
-          .locator("body")
-          .innerText()
-          .catch(() => "Page unavailable")
-      )
-      await page
-        .screenshot({ path: join(evidence, "lifecycle-failure.png") })
-        .catch(() => {})
-    }
-    throw error
-  } finally {
-    await close(false)
-    console.log(`Isolated test data: ${root}`)
-  }
-  process.exit(0)
-}
-
-if (process.argv.includes("--history-only")) {
+async function verifyHistory({ page }) {
   const sources = join(root, "[测试分组] 中文目录")
   const inner = join(sources, "嵌套归档.zip")
   const outer = join(sources, "顶层归档.7z")
   const openedDirectories = []
   const explorerPaths = () => {
     const result = spawnSync(
-      "powershell.exe",
+      "pwsh.exe",
       [
         "-NoProfile",
         "-Command",
@@ -1070,7 +744,6 @@ if (process.argv.includes("--history-only")) {
       )
       assert.equal(created.status, 0, created.stderr)
     }
-    await launch()
     const started = await invoke("recovery_start", {
       request: {
         archivePath: outer,
@@ -1099,8 +772,7 @@ if (process.argv.includes("--history-only")) {
     assert.equal(history.entries[0].archiveName, "顶层归档.7z")
     assert.equal(history.entries[0].children.length, 1)
     assert.equal(history.entries[0].children[0].archiveName, "嵌套归档.zip")
-    await close()
-    await launch()
+    page = await restart()
     await page.getByRole("button", { name: "历史", exact: true }).click()
     const rootEntry = page.getByRole("article", {
       name: "顶层归档.7z",
@@ -1185,19 +857,12 @@ if (process.argv.includes("--history-only")) {
     }
     await expect(nestedEntry).toBeVisible()
     await page.screenshot({ path: join(evidence, "native-nested-history.png") })
-    assert.deepEqual(errors, [])
     console.log(
       "PASS: real nested extraction / grouped search and pagination / restart / DPAPI password / Explorer folder shortcuts."
     )
-  } catch (error) {
-    await page
-      ?.screenshot({ path: join(evidence, "native-history-failure.png") })
-      .catch(() => {})
-    throw error
   } finally {
-    await close(false)
     spawnSync(
-      "powershell.exe",
+      "pwsh.exe",
       [
         "-NoProfile",
         "-Command",
@@ -1212,14 +877,12 @@ if (process.argv.includes("--history-only")) {
         },
       }
     )
-    console.log(`Isolated history test data: ${root}`)
   }
-  process.exit(0)
 }
 
-try {
-  await launch()
+async function verifyDefault() {
   await verifyAiFileReference()
+  let page = desktop.page
   assert.equal((await invoke("recovery_queue_load")).enabled, false)
   await page.getByRole("button", { name: "打开解压选项" }).click()
   await page.getByLabel("记住任务队列").click()
@@ -1236,12 +899,12 @@ try {
           .items.length
     )
     .toBe(3)
-  await close()
-  await writeFile(
-    changed,
-    Buffer.concat([await readFile(changed), Buffer.from("changed")])
-  )
-  await launch()
+  page = await restart(async () => {
+    await writeFile(
+      changed,
+      Buffer.concat([await readFile(changed), Buffer.from("changed")])
+    )
+  })
   await page.getByRole("button", { name: "打开解压选项" }).click()
   await expect(page.getByText(/已找回 3 项/)).toBeVisible()
   await page.keyboard.press("Escape")
@@ -1332,8 +995,7 @@ try {
     resolve(savedArchive.outputDirectory),
     resolve(status.outputDirectory)
   )
-  await close()
-  await launch()
+  page = await restart()
   await page.getByRole("button", { name: "历史", exact: true }).click()
   const historyEntries = page.getByRole("article")
   await expect(
@@ -1423,11 +1085,8 @@ try {
     assert.equal(packed.status, 0, packed.stderr)
   }
   await page.getByRole("button", { name: "设置", exact: true }).click()
-  await page.getByRole("button", { name: "解压行为", exact: true }).click()
-  const extractionOptions = page.getByRole("dialog", {
-    name: "解压行为",
-    exact: true,
-  })
+  await page.getByRole("tab", { name: "解压与解密", exact: true }).click()
+  const extractionOptions = page.getByRole("tabpanel", { name: "解压与解密" })
   const cleanupSwitch = extractionOptions.getByRole("switch", {
     name: "智能清理空文件夹",
   })
@@ -1649,8 +1308,7 @@ try {
   await page.screenshot({
     path: join(evidence, "native-empty-folder-settings.png"),
   })
-  await close()
-  await launch()
+  page = await restart()
   assert.equal(
     (await invoke("settings_get")).recovery.removeEmptyDirectories,
     true
@@ -1725,15 +1383,16 @@ try {
     "data-activity",
     "running"
   )
+  let motionWindowHandle = null
   const setWindowVisibility = (show) => {
     const result = spawnSync(
-      "powershell.exe",
+      "pwsh.exe",
       [
         "-NoProfile",
         "-Command",
         `
       Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class MotionWindow { [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h, int n); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h); [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h); }'
-      $taskWindow = ${motionWindowHandle ? `[IntPtr]${motionWindowHandle}` : `[Diagnostics.Process]::GetProcessById(${child.pid}).MainWindowHandle`}
+      $taskWindow = ${motionWindowHandle ? `[IntPtr]${motionWindowHandle}` : `[Diagnostics.Process]::GetProcessById(${desktop.child.pid}).MainWindowHandle`}
       [MotionWindow]::ShowWindow($taskWindow, ${show ? 9 : 6}) | Out-Null
       ${show ? "[MotionWindow]::SetForegroundWindow($taskWindow) | Out-Null" : ""}
       [MotionWindow]::IsIconic($taskWindow)
@@ -1801,26 +1460,7 @@ try {
       assert.deepEqual(await readdir(join(sessionRoot, name)), ["owner.lock"])
     else assert.equal(name, "cleanup.lock")
   }
-  assert.deepEqual(errors, [])
   console.log(
     `PASS: native UI / Rust IPC / AI file references / restart / changed source / real 7-Zip / report files / empty-folder cleanup / wrapper flattening / cancellation / close cleanup. Screenshots: ${evidence}`
   )
-} catch (error) {
-  console.error(error)
-  if (page)
-    console.error(
-      await page
-        .locator("body")
-        .innerText()
-        .catch(() => "Page unavailable")
-    )
-  if (page)
-    await page
-      .screenshot({ path: join(evidence, "failure.png") })
-      .catch(() => {})
-  throw error
-} finally {
-  await close(false)
-  // Keep isolated evidence for inspection. Never delete arbitrary user-provided paths.
-  console.log(`Isolated test data: ${root}`)
 }

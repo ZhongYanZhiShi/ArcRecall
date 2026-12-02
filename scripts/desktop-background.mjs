@@ -6,12 +6,10 @@ import { expect } from "@playwright/test"
 
 export async function verifyBackground({
   invoke,
-  getPage,
   root,
   evidence,
   sevenZip,
-  close,
-  launch,
+  restart,
 }) {
   const payload = join(root, "内容.txt")
   const inner = join(root, "嵌套归档.zip")
@@ -73,11 +71,9 @@ export async function verifyBackground({
       )
     )
   }
-  await close()
-  await launch()
+  const page = await restart()
   const persisted = (await records()).find((r) => r.taskId === started.taskId)
   assert.deepEqual(persisted.archiveTree, result.archiveTree)
-  const page = getPage()
   await page.getByRole("button", { name: "历史", exact: true }).click()
   await page.getByRole("button", { name: "任务记录", exact: true }).click()
   await expect(page.getByText("嵌套归档结果树（2）")).toBeVisible()

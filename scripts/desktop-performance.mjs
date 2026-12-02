@@ -13,7 +13,6 @@ export async function verifyNativePerformance({
   root,
   evidence,
   sevenZip,
-  errors,
 }) {
   const candidates = Array.from(
     { length: 20_000 },
@@ -136,7 +135,6 @@ export async function verifyNativePerformance({
   assert.equal(empty.totalCount, 0)
   assert.equal(empty.matchedCount, 0)
   assert.equal(empty.passwordCount, 0)
-  assert.deepEqual(errors, [])
   await writeFile(
     join(evidence, "performance.json"),
     JSON.stringify(metrics, null, 2)

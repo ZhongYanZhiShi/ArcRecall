@@ -152,9 +152,15 @@ export async function verifyKeyboardFocus({ page, invoke, evidence }) {
         await expect(page.getByRole("dialog")).toBeHidden()
         await expect(button("添加密码")).toBeFocused()
         await nav("设置")
-        await page.getByRole("tab", { name: "解密引擎", exact: true }).click()
-        await tabTo(button("解压行为"))
+        await page.getByRole("tab", { name: "解压与解密", exact: true }).click()
+        const engineManager = button("引擎管理")
+        await tabTo(engineManager)
         await page.keyboard.press("Enter")
+        const engineDialog = page.getByRole("dialog", { name: "引擎管理" })
+        await expect(engineDialog).toBeVisible()
+        await page.keyboard.press("Escape")
+        await expect(engineDialog).toBeHidden()
+        await expect(engineManager).toBeFocused()
         const limit = page.getByRole("spinbutton", {
           name: "目录扫描文件数上限",
           exact: true,
@@ -168,9 +174,6 @@ export async function verifyKeyboardFocus({ page, invoke, evidence }) {
         await expect(page.locator("[data-sonner-toast]").last()).toContainText(
           "已保存扫描上限：12"
         )
-        await page.keyboard.press("Escape")
-        await expect(page.getByRole("dialog")).toBeHidden()
-        await expect(button("解压行为")).toBeFocused()
         records.push({
           ...context,
           kind: "keyboard-actions",

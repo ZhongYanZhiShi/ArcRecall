@@ -24,7 +24,7 @@ export async function verifyTitlebar({ page, invoke, evidence, child }) {
   await expect.poll(() => invoke("plugin:window|is_maximized")).toBe(false)
   // Capture the real HWND before minimizing; MainWindowHandle may then return zero.
   const handle = spawnSync(
-    "powershell.exe",
+    "pwsh.exe",
     [
       "-NoProfile",
       "-Command",
@@ -38,7 +38,7 @@ export async function verifyTitlebar({ page, invoke, evidence, child }) {
   await button("最小化窗口").click()
   await expect.poll(() => invoke("plugin:window|is_minimized")).toBe(true)
   const restored = spawnSync(
-    "powershell.exe",
+    "pwsh.exe",
     [
       "-NoProfile",
       "-Command",
@@ -49,9 +49,11 @@ export async function verifyTitlebar({ page, invoke, evidence, child }) {
   assert.equal(restored.status, 0, restored.stderr)
   await expect.poll(() => invoke("plugin:window|is_minimized")).toBe(false)
   await button("关闭窗口").click()
-  await expect.poll(() => child.exitCode, { timeout: 10000 }).not.toBeNull()
-  assert.equal(child.exitCode, 0)
+  await expect
+    .poll(() => invoke("plugin:window|is_visible", { label: "main" }))
+    .toBe(false)
+  assert.equal(child.exitCode, null)
   console.log(
-    "PASS: native custom titlebar, themes, maximize/restore, double-click, minimize, graceful close"
+    "PASS: native custom titlebar, themes, maximize/restore, double-click, minimize and close to tray"
   )
 }

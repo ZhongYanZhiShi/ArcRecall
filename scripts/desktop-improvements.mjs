@@ -18,17 +18,13 @@ export async function verifyImprovements({
       .getByRole("button", { name, exact: true })
       .click()
   await nav("设置")
-  await page.getByRole("tab", { name: "解密引擎", exact: true }).click()
-  await page.getByRole("button", { name: "解压行为", exact: true }).click()
+  await page.getByRole("tab", { name: "解压与解密", exact: true }).click()
   const scan = page.getByLabel("目录扫描文件数上限", { exact: true })
   await expect(scan).toHaveValue("0")
   await scan.fill("123")
-  await page.keyboard.press("Escape")
   await nav("字典")
   await nav("设置")
-  await page.getByRole("button", { name: "解压行为", exact: true }).click()
   await expect(scan).toHaveValue("123")
-  await page.keyboard.press("Escape")
   const backup = await invoke("data_backup")
   await invoke("settings_update", {
     update: { kind: "scanMaxFilesPerDirectory", value: 456 },
@@ -42,8 +38,7 @@ export async function verifyImprovements({
     .getByRole("button", { name: "备份当前数据并恢复", exact: true })
     .click()
   await expect(page.getByRole("alertdialog")).not.toBeVisible()
-  await page.getByRole("tab", { name: "解密引擎", exact: true }).click()
-  await page.getByRole("button", { name: "解压行为", exact: true }).click()
+  await page.getByRole("tab", { name: "解压与解密", exact: true }).click()
   await expect(scan).toHaveValue("0")
   assert.equal(
     (await invoke("settings_get")).recovery.scanMaxFilesPerDirectory,
@@ -52,7 +47,6 @@ export async function verifyImprovements({
   await page.screenshot({
     path: join(evidence, "restored-engine-settings.png"),
   })
-  await page.keyboard.press("Escape")
   console.log(
     "PASS: native restore refreshes engine settings; ordinary navigation preserves unsaved input"
   )

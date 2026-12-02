@@ -14,16 +14,14 @@ import { expect } from "@playwright/test"
 
 export async function verifyArchiveExtensions({
   invoke,
-  getPage,
+  page,
   data,
   evidence,
   binary,
   archive,
   password,
-  close,
-  launch,
+  restart,
 }) {
-  let page = getPage()
   const work = join(data, "[测试分组] 中文目录")
   await mkdir(work, { recursive: true })
   const source = join(work, "资料.bin")
@@ -328,9 +326,7 @@ export async function verifyArchiveExtensions({
   )
   assert.equal(checkpoint.items[0].request.volumeSizeMib, 1)
   assert.ok(!JSON.stringify(checkpoint).includes(password))
-  await close()
-  await launch()
-  page = getPage()
+  page = await restart()
   assert.equal(
     (await invoke("settings_get")).recovery.extractionLimits.maxDepth,
     2
