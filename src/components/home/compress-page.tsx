@@ -528,7 +528,11 @@ export function CompressPage({
       await compressionQueue.stop().catch(notifyCompressionError)
       return
     }
-    if (!task?.running || cancelRequest.current === task.taskId) {
+    if (
+      !task?.running ||
+      task.phase === "savingRecord" ||
+      cancelRequest.current === task.taskId
+    ) {
       return
     }
     const taskId = task.taskId
@@ -536,7 +540,10 @@ export function CompressPage({
     setCancellingTaskId(taskId)
     setError(null)
     try {
-      await cancelCompression(taskId)
+      if (!(await cancelCompression(taskId))) {
+        if (cancelRequest.current === taskId) cancelRequest.current = null
+        setCancellingTaskId((current) => (current === taskId ? null : current))
+      }
     } catch (reason) {
       if (cancelRequest.current === taskId) cancelRequest.current = null
       setCancellingTaskId((current) => (current === taskId ? null : current))
@@ -647,7 +654,11 @@ export function CompressPage({
       handleMoveSource={handleMoveSource}
       onRemoveSource={handleRemoveSource}
       handleStart={handleStart}
-      handleCancel={handleCancel}
+      handleCancel={
+        compressionBatch.running || task?.phase !== "savingRecord"
+          ? handleCancel
+          : undefined
+      }
       cancelling={Boolean(task?.running && cancellingTaskId === task.taskId)}
       handleSavePermanentPassword={handleSavePermanentPassword}
       handleDeletePermanentPassword={handleDeletePermanentPassword}

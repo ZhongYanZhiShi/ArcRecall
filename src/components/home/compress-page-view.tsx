@@ -163,7 +163,7 @@ type CompressPageViewProps = {
   handleMoveSource: (index: number, direction: -1 | 1) => void
   onRemoveSource: (index: number) => void
   handleStart: (skipAiRename?: boolean, queueOnly?: boolean) => Promise<void>
-  handleCancel: () => Promise<void>
+  handleCancel?: () => Promise<void>
   cancelling: boolean
   handleSavePermanentPassword: () => Promise<void>
   handleDeletePermanentPassword: () => Promise<void>
@@ -1259,7 +1259,7 @@ export function CompressPageView({
                   type="button"
                   variant="outline"
                   onClick={handleCancel}
-                  disabled={cancelling}
+                  disabled={cancelling || !handleCancel}
                   aria-busy={cancelling}
                 >
                   <Square data-icon="inline-start" />

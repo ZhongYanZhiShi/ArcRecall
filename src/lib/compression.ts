@@ -10,6 +10,7 @@ export type CompressionPhase =
   | "preparing"
   | "compressing"
   | "verifying"
+  | "savingRecord"
   | "completed"
   | "cancelled"
   | "failed"

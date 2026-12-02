@@ -3,9 +3,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arc_recall_core::task_records::{CompressionVerification, TaskRecord, TaskRecordStore};
 use arc_recall_core::{
     CancellationToken, CompressionError, CompressionFormat, CompressionJob, CompressionPhase,
-    CompressionUpdate, compress_archive, path_for_display, prepare_compression,
+    CompressionResult, CompressionUpdate, compress_archive, path_for_display, prepare_compression,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -46,7 +47,7 @@ pub(crate) struct CompressionStartRequest {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CompressionTaskStatus {
     compression_succeeded: bool,
-    verification: Option<arc_recall_core::task_records::CompressionVerification>,
+    verification: Option<CompressionVerification>,
     task_id: String,
     phase: CompressionPhase,
     running: bool,
@@ -83,7 +84,7 @@ impl CompressionTaskHandle {
 
     fn request_cancel(&self) -> Result<bool, String> {
         let mut status = self.status.lock().map_err(|error| error.to_string())?;
-        if !status.running {
+        if !status.running || status.phase == CompressionPhase::SavingRecord {
             return Ok(false);
         }
         self.cancellation.cancel();
@@ -174,7 +175,7 @@ pub(crate) async fn compression_start(
             || request.password.as_ref().is_some_and(|p| !p.is_empty()),
     };
     let record_path = state.paths.root.join("task-records.db");
-    let mut record = arc_recall_core::task_records::TaskRecord {
+    let mut record = TaskRecord {
         compression: compression_options
             .validate()
             .is_ok()
@@ -187,7 +188,7 @@ pub(crate) async fn compression_start(
         state: "running".into(),
         ..Default::default()
     };
-    arc_recall_core::task_records::TaskRecordStore::open(&record_path)?
+    TaskRecordStore::open(&record_path)?
         .save_for_session(&record, state.recovery_session.directory())?;
     let preparation = async {
         let seven_zip = require_seven_zip(&state).await?;
@@ -240,7 +241,7 @@ pub(crate) async fn compression_start(
             .into();
             record.failure_kind = Some("Preparation".into());
             record.elapsed_ms = current_time_ms().saturating_sub(record.started_at_ms);
-            arc_recall_core::task_records::TaskRecordStore::open(&record_path)?.save(&record)?;
+            TaskRecordStore::open(&record_path)?.save(&record)?;
             return Err(error);
         }
     };
@@ -250,7 +251,7 @@ pub(crate) async fn compression_start(
         .map(path_for_display)
         .unwrap_or_default();
     record.output_path = Some(path_for_display(prepared.output_path()));
-    arc_recall_core::task_records::TaskRecordStore::open(&record_path)?
+    TaskRecordStore::open(&record_path)?
         .save_for_session(&record, state.recovery_session.directory())?;
     let started_at_ms = record.started_at_ms;
     let initial = CompressionTaskStatus {
@@ -317,8 +318,12 @@ pub(crate) async fn compression_start(
                 &cancellation,
                 |update: CompressionUpdate| {
                     if let Ok(mut task_status) = status_for_updates.lock() {
-                        task_status.phase = update.phase;
-                        task_status.message = update.message;
+                        // The engine has produced an archive. Verification and the
+                        // terminal task record still belong to this worker.
+                        if update.phase != CompressionPhase::Completed {
+                            task_status.phase = update.phase;
+                            task_status.message = update.message;
+                        }
                         task_status.processed_source_count = update.processed_source_count;
                         task_status.total_source_count = update.total_source_count;
                     }
@@ -328,9 +333,14 @@ pub(crate) async fn compression_start(
                 record.compression_succeeded = true;
                 record.output_path = Some(path_for_display(&compressed.output_path));
                 if request.verify_after_compression {
-                    use arc_recall_core::task_records::CompressionVerification;
                     record.compression_verification = Some(CompressionVerification::Running);
-                    if arc_recall_core::task_records::TaskRecordStore::open(&record_path)
+                    if let Ok(mut status) = status_for_updates.lock() {
+                        status.compression_succeeded = true;
+                        status.verification = Some(CompressionVerification::Running);
+                        status.phase = CompressionPhase::Verifying;
+                        status.message = "压缩完成，正在校验归档完整性…".into();
+                    }
+                    if TaskRecordStore::open(&record_path)
                         .and_then(|store| store.save_for_session(&record, &verification_root))
                         .is_err()
                     {
@@ -342,12 +352,6 @@ pub(crate) async fn compression_start(
                             "压缩完成，但校验阶段记录保存失败。",
                             std::iter::empty(),
                         );
-                    }
-                    if let Ok(mut status) = status_for_updates.lock() {
-                        status.compression_succeeded = true;
-                        status.verification = Some(CompressionVerification::Running);
-                        status.phase = CompressionPhase::Verifying;
-                        status.message = "压缩完成，正在校验归档完整性…".into();
                     }
                     let checked = tempfile::tempdir_in(&verification_root)
                         .map_err(|e| e.to_string())
@@ -375,120 +379,7 @@ pub(crate) async fn compression_start(
             }
             result
         }));
-        if result.is_err() && record.compression_succeeded {
-            record.compression_verification =
-                Some(arc_recall_core::task_records::CompressionVerification::Failed);
-        }
-        if let Ok(mut task_status) = status_for_result.lock() {
-            task_status.compression_succeeded = record.compression_succeeded;
-            task_status.verification = record.compression_verification;
-            task_status.running = false;
-            task_status.completed = true;
-            task_status.elapsed_ms = current_time_ms().saturating_sub(task_status.started_at_ms);
-            match result {
-                Ok(Ok(result)) => {
-                    task_status.phase = CompressionPhase::Completed;
-                    task_status.success = true;
-                    task_status.message = "压缩完成。".into();
-                    task_status.processed_source_count = result.source_count;
-                    task_status.output_path = path_for_display(&result.output_path);
-                    record.state = "success".into();
-                    if let Some(verification) = record.compression_verification {
-                        use arc_recall_core::task_records::CompressionVerification;
-                        if verification == CompressionVerification::Passed {
-                            task_status.message = "压缩完成，完整性校验通过。".into();
-                        } else {
-                            task_status.success = false;
-                            task_status.phase = CompressionPhase::Failed;
-                            task_status.cancelled =
-                                verification == CompressionVerification::Cancelled;
-                            task_status.message = if task_status.cancelled {
-                                "压缩完成，校验已取消；归档已保留，可单独重新校验。"
-                            } else {
-                                "压缩完成，但完整性校验未通过；归档已保留，请重新校验。"
-                            }
-                            .into();
-                            record.state = "partial".into();
-                            record.failure_kind = Some("Verification".into());
-                        }
-                    }
-                    record.elapsed_ms = task_status.elapsed_ms;
-                    record.output_path = Some(task_status.output_path.clone());
-                    persist_compression_record(&record_path, &record, &logger);
-                    drop(task_status);
-                    write_log(
-                        &logger,
-                        LogLevel::Info,
-                        "compression",
-                        "compression.completed",
-                        "压缩任务已完成。",
-                        [
-                            ("task_id".into(), task_id.clone()),
-                            ("source_count".into(), result.source_count.to_string()),
-                        ],
-                    );
-                }
-                Ok(Err(CompressionError::Cancelled)) => {
-                    task_status.phase = CompressionPhase::Cancelled;
-                    task_status.cancelled = true;
-                    task_status.message = "压缩任务已取消，临时归档已清理。".into();
-                    record.state = "cancelled".into();
-                    record.elapsed_ms = task_status.elapsed_ms;
-                    persist_compression_record(&record_path, &record, &logger);
-                    drop(task_status);
-                    write_log(
-                        &logger,
-                        LogLevel::Warn,
-                        "compression",
-                        "compression.cancelled",
-                        "压缩任务已取消。",
-                        [("task_id".into(), task_id.clone())],
-                    );
-                }
-                Ok(Err(error)) => {
-                    task_status.phase = CompressionPhase::Failed;
-                    task_status.message = error.to_string();
-                    record.state = "failed".into();
-                    record.elapsed_ms = task_status.elapsed_ms;
-                    record.failure_kind = Some("Process".into());
-                    persist_compression_record(&record_path, &record, &logger);
-                    drop(task_status);
-                    write_log(
-                        &logger,
-                        LogLevel::Error,
-                        "compression",
-                        "compression.failed",
-                        "压缩任务执行失败。",
-                        [("task_id".into(), task_id.clone())],
-                    );
-                }
-                Err(payload) => {
-                    task_status.phase = CompressionPhase::Failed;
-                    task_status.message = format!(
-                        "压缩后台任务异常终止：{}",
-                        panic_payload_message(payload.as_ref())
-                    );
-                    record.state = if record.compression_succeeded {
-                        "partial"
-                    } else {
-                        "failed"
-                    }
-                    .into();
-                    record.elapsed_ms = task_status.elapsed_ms;
-                    record.failure_kind = Some("Process".into());
-                    persist_compression_record(&record_path, &record, &logger);
-                    drop(task_status);
-                    write_log(
-                        &logger,
-                        LogLevel::Error,
-                        "compression",
-                        "compression.panicked",
-                        "压缩后台任务异常终止。",
-                        [("task_id".into(), task_id.clone())],
-                    );
-                }
-            }
-        }
+        finish_compression(&status_for_result, record, result, &record_path, &logger);
     });
 
     start_reservation.release();
@@ -516,7 +407,7 @@ pub(crate) fn compression_status(
         .lock()
         .map_err(|error| error.to_string())?
         .clone();
-    if status.running {
+    if status.running && status.phase != CompressionPhase::SavingRecord {
         status.elapsed_ms = current_time_ms().saturating_sub(status.started_at_ms);
     }
     Ok(Some(status))
@@ -607,15 +498,108 @@ fn next_compression_task_id() -> String {
     format!("compression-{timestamp}-{sequence}")
 }
 
-fn persist_compression_record(
-    path: &std::path::Path,
-    record: &arc_recall_core::task_records::TaskRecord,
+fn finish_compression(
+    status: &Mutex<CompressionTaskStatus>,
+    mut record: TaskRecord,
+    result: std::thread::Result<Result<CompressionResult, CompressionError>>,
+    record_path: &std::path::Path,
     logger: &crate::logging::LogStore,
 ) {
-    if arc_recall_core::task_records::TaskRecordStore::open(path)
-        .and_then(|store| store.save(record))
+    if result.is_err() && record.compression_succeeded {
+        record.compression_verification = Some(CompressionVerification::Failed);
+    }
+    // The queue may start its next task as soon as it sees a terminal status.
+    // Keep polling available while the worker still owns the record and lease.
+    let mut finished = {
+        let mut live = status.lock().unwrap_or_else(|e| e.into_inner());
+        live.phase = CompressionPhase::SavingRecord;
+        live.elapsed_ms = current_time_ms().saturating_sub(live.started_at_ms);
+        live.message = "正在保存压缩任务记录…".into();
+        live.compression_succeeded = record.compression_succeeded;
+        live.verification = record.compression_verification;
+        if let Some(path) = &record.output_path {
+            live.output_path.clone_from(path);
+        }
+        live.clone()
+    };
+    finished.running = false;
+    finished.completed = true;
+    record.elapsed_ms = finished.elapsed_ms;
+    let mut context = vec![("task_id".into(), record.task_id.clone())];
+    let (level, event, message) = match result {
+        Ok(Ok(result)) => {
+            finished.phase = CompressionPhase::Completed;
+            finished.success = true;
+            finished.message = "压缩完成。".into();
+            finished.processed_source_count = result.source_count;
+            finished.output_path = path_for_display(&result.output_path);
+            record.state = "success".into();
+            if let Some(verification) = record.compression_verification {
+                if verification == CompressionVerification::Passed {
+                    finished.message = "压缩完成，完整性校验通过。".into();
+                } else {
+                    finished.success = false;
+                    finished.phase = CompressionPhase::Failed;
+                    finished.cancelled = verification == CompressionVerification::Cancelled;
+                    finished.message = if finished.cancelled {
+                        "压缩完成，校验已取消；归档已保留，可单独重新校验。"
+                    } else {
+                        "压缩完成，但完整性校验未通过；归档已保留，请重新校验。"
+                    }
+                    .into();
+                    record.state = "partial".into();
+                    record.failure_kind = Some("Verification".into());
+                }
+            }
+            record.output_path = Some(finished.output_path.clone());
+
+            context.push(("source_count".into(), result.source_count.to_string()));
+            (LogLevel::Info, "compression.completed", "压缩任务已完成。")
+        }
+        Ok(Err(CompressionError::Cancelled)) => {
+            finished.phase = CompressionPhase::Cancelled;
+            finished.cancelled = true;
+            finished.message = "压缩任务已取消，临时归档已清理。".into();
+            record.state = "cancelled".into();
+
+            (LogLevel::Warn, "compression.cancelled", "压缩任务已取消。")
+        }
+        Ok(Err(error)) => {
+            finished.phase = CompressionPhase::Failed;
+            finished.message = error.to_string();
+            record.state = "failed".into();
+            record.failure_kind = Some("Process".into());
+
+            (LogLevel::Error, "compression.failed", "压缩任务执行失败。")
+        }
+        Err(payload) => {
+            finished.phase = CompressionPhase::Failed;
+            finished.message = format!(
+                "压缩后台任务异常终止：{}",
+                panic_payload_message(payload.as_ref())
+            );
+            record.state = if record.compression_succeeded {
+                "partial"
+            } else {
+                "failed"
+            }
+            .into();
+            record.failure_kind = Some("Process".into());
+
+            (
+                LogLevel::Error,
+                "compression.panicked",
+                "压缩后台任务异常终止。",
+            )
+        }
+    };
+    if TaskRecordStore::open(record_path)
+        .and_then(|store| store.save(&record))
         .is_err()
     {
+        finished
+            .message
+            .push_str(" 任务记录保存失败，请保留当前结果。");
         write_log(
             logger,
             LogLevel::Error,
@@ -625,15 +609,16 @@ fn persist_compression_record(
             std::iter::empty(),
         );
     }
+    *status.lock().unwrap_or_else(|e| e.into_inner()) = finished;
+    write_log(logger, level, "compression", event, message, context);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn cancellation_preserves_completed_compression_result() {
-        let status = Arc::new(Mutex::new(CompressionTaskStatus {
+    fn running_task() -> CompressionTaskHandle {
+        let status = CompressionTaskStatus {
             compression_succeeded: false,
             verification: None,
             task_id: "test".into(),
@@ -648,12 +633,18 @@ mod tests {
             started_at_ms: 0,
             elapsed_ms: 0,
             output_path: "archive.7z".into(),
-        }));
-        let task = CompressionTaskHandle {
+        };
+        CompressionTaskHandle {
             id: "test".into(),
             cancellation: CancellationToken::default(),
-            status: Arc::clone(&status),
-        };
+            status: Arc::new(Mutex::new(status)),
+        }
+    }
+
+    #[test]
+    fn cancellation_preserves_completed_compression_result() {
+        let task = running_task();
+        let status = &task.status;
         assert!(task.request_cancel().unwrap());
         assert!(task.cancellation.is_cancelled());
         {
@@ -669,6 +660,154 @@ mod tests {
         assert_eq!(status.message, "压缩完成。");
         assert_eq!(status.phase, CompressionPhase::Completed);
         assert!(status.success);
+    }
+
+    #[test]
+    fn busy_record_write_keeps_status_readable_and_defers_queue_completion() {
+        use std::time::{Duration, Instant};
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("records.db");
+        let logger = crate::logging::LogStore::new(directory.path().join("logs")).unwrap();
+        let task = running_task();
+        let record = TaskRecord {
+            task_id: task.id.clone(),
+            operation: arc_recall_core::task_records::TaskOperation::Compression,
+            state: "running".into(),
+            compression_succeeded: true,
+            compression_verification: Some(CompressionVerification::Failed),
+            ..Default::default()
+        };
+        let store = TaskRecordStore::open(&database).unwrap();
+        store.save(&record).unwrap();
+        let connection = rusqlite::Connection::open(&database).unwrap();
+        connection.execute_batch("BEGIN EXCLUSIVE").unwrap();
+        let output = directory.path().join("已生成的归档.zip");
+        std::fs::write(&output, b"archive").unwrap();
+        std::thread::scope(|scope| {
+            let result = Ok(Ok(CompressionResult {
+                output_path: output.clone(),
+                source_count: 1,
+            }));
+            let worker = scope
+                .spawn(|| finish_compression(&task.status, record, result, &database, &logger));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                if let Ok(status) = task.status.try_lock()
+                    && status.phase == CompressionPhase::SavingRecord
+                {
+                    assert!(status.running && !status.completed);
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "status must be readable while SQLite is busy"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(task.is_running().unwrap());
+            assert!(!task.request_cancel().unwrap());
+            connection.execute_batch("ROLLBACK").unwrap();
+            worker.join().unwrap();
+        });
+        assert!(!task.is_running().unwrap());
+        let status = task.status.lock().unwrap();
+        let saved = store.find(&task.id).unwrap().unwrap();
+        assert!(status.completed && !status.success && status.compression_succeeded);
+        assert_eq!(saved.state, "partial");
+        assert_eq!(saved.failure_kind.as_deref(), Some("Verification"));
+        assert_eq!(saved.compression_verification, status.verification);
+        assert_eq!(saved.output_path.as_ref(), Some(&status.output_path));
+        assert_eq!(std::fs::read(output).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn cancellation_process_failure_and_worker_panic_persist_the_terminal_result() {
+        let directory = tempfile::tempdir().unwrap();
+        let database = directory.path().join("records.db");
+        let logger = crate::logging::LogStore::new(directory.path().join("logs")).unwrap();
+        let store = TaskRecordStore::open(&database).unwrap();
+        let output = directory.path().join("压缩输出.zip");
+        std::fs::write(&output, b"archive").unwrap();
+        for (result, phase, state, failure_kind, archived) in [
+            (
+                Ok(Err(CompressionError::Cancelled)),
+                CompressionPhase::Cancelled,
+                "cancelled",
+                None,
+                false,
+            ),
+            (
+                Ok(Err(CompressionError::SevenZip("读取源文件失败".into()))),
+                CompressionPhase::Failed,
+                "failed",
+                Some("Process"),
+                false,
+            ),
+            (
+                Err(Box::new("校验线程中断") as Box<dyn std::any::Any + Send>),
+                CompressionPhase::Failed,
+                "partial",
+                Some("Process"),
+                true,
+            ),
+        ] {
+            let task = running_task();
+            let record = TaskRecord {
+                task_id: task.id.clone(),
+                operation: arc_recall_core::task_records::TaskOperation::Compression,
+                compression_succeeded: archived,
+                compression_verification: archived.then_some(CompressionVerification::Running),
+                output_path: archived.then(|| path_for_display(&output)),
+                ..Default::default()
+            };
+            finish_compression(&task.status, record, result, &database, &logger);
+
+            let status = task.status.lock().unwrap();
+            let saved = store.find(&task.id).unwrap().unwrap();
+            assert!(status.completed && !status.running && !status.success);
+            assert_eq!(status.phase, phase);
+            assert_eq!(status.cancelled, phase == CompressionPhase::Cancelled);
+            assert_eq!(saved.state, state);
+            assert_eq!(saved.failure_kind.as_deref(), failure_kind);
+            assert_eq!(saved.compression_succeeded, archived);
+            assert_eq!(
+                status.verification,
+                archived.then_some(CompressionVerification::Failed)
+            );
+            assert_eq!(saved.compression_verification, status.verification);
+            assert_eq!(
+                saved.output_path,
+                archived.then(|| path_for_display(&output))
+            );
+        }
+        assert_eq!(std::fs::read(output).unwrap(), b"archive");
+    }
+
+    #[test]
+    fn record_write_failure_keeps_the_completed_archive_and_reports_the_error() {
+        let directory = tempfile::tempdir().unwrap();
+        let logger = crate::logging::LogStore::new(directory.path().join("logs")).unwrap();
+        let output = directory.path().join("已完成的归档.zip");
+        std::fs::write(&output, b"archive").unwrap();
+        let task = running_task();
+        let record = TaskRecord {
+            task_id: task.id.clone(),
+            operation: arc_recall_core::task_records::TaskOperation::Compression,
+            compression_succeeded: true,
+            ..Default::default()
+        };
+        let result = Ok(Ok(CompressionResult {
+            output_path: output.clone(),
+            source_count: 1,
+        }));
+        // Opening a directory as a database fails on every supported filesystem.
+        finish_compression(&task.status, record, result, directory.path(), &logger);
+        let status = task.status.lock().unwrap();
+        assert!(status.completed && !status.running && status.success);
+        assert_eq!(status.phase, CompressionPhase::Completed);
+        assert!(status.message.contains("任务记录保存失败"));
+        assert_eq!(status.output_path, path_for_display(&output));
+        assert_eq!(std::fs::read(output).unwrap(), b"archive");
     }
 
     #[test]

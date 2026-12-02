@@ -43,6 +43,7 @@ pub enum CompressionPhase {
     Preparing,
     Compressing,
     Verifying,
+    SavingRecord,
     Completed,
     Cancelled,
     Failed,

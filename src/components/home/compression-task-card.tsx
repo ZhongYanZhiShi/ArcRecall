@@ -59,7 +59,9 @@ export function CompressionTaskCard({
               {task.running
                 ? task.phase === "verifying"
                   ? "正在校验归档"
-                  : "正在压缩"
+                  : task.phase === "savingRecord"
+                    ? "正在保存任务记录"
+                    : "正在压缩"
                 : task.success
                   ? "压缩完成"
                   : task.compressionSucceeded
