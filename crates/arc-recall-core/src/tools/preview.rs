@@ -1,10 +1,11 @@
+use super::seven_zip_listing::{ListingUse, read_entries};
 use super::{CancellationToken, ProcessRequest, analyze_archive, run_process};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     path::Path,
     sync::Mutex,
     time::Duration,
@@ -122,7 +123,7 @@ impl ArchivePreviewIndex {
     }
 
     fn from_listing_with_stream(
-        mut reader: impl BufRead,
+        reader: impl BufRead,
         directory: tempfile::TempDir,
         cancellation: &CancellationToken,
         unnamed_stream: bool,
@@ -136,112 +137,48 @@ impl ArchivePreviewIndex {
         let mut insert = tx.prepare("INSERT INTO entries(path,normalized,size,directory,encrypted,link,extension) VALUES (?1,?2,?3,?4,?5,?6,?7)").map_err(|e| e.to_string())?;
         let (mut total_entries, mut total_bytes) = (0usize, 0u64);
         let mut selection_error = None;
-        let mut entry = ArchivePreviewEntry::default();
-        let mut has_size = false;
-        let mut body = false;
-        let mut line = String::new();
-        loop {
-            if cancellation.is_cancelled() {
-                return Err("读取目录已取消。".into());
+        read_entries(reader, ListingUse::Preview(cancellation), |mut entry| {
+            if entry.path.is_empty() {
+                if !unnamed_stream {
+                    return Err("目录条目缺少路径，无法可靠读取。".into());
+                }
+                entry.path = "未命名数据流".into();
+                selection_error = Some("此数据流未保存文件名，请使用整包解压。".into());
             }
-            line.clear();
-            let read = Read::take(&mut reader, 65537)
-                .read_line(&mut line)
+            let size = entry.size.unwrap_or(0);
+            total_entries += 1;
+            if total_entries > MAX_ENTRIES {
+                return Err("归档超过 100 万项索引上限，未生成不完整预览。".into());
+            }
+            if size > i64::MAX as u64 {
+                return Err("无效的条目大小。".into());
+            }
+            if !entry.directory {
+                total_bytes = total_bytes.checked_add(size).ok_or("归档声明大小溢出。")?;
+            }
+            if entry.link || !safe_member(&entry.path) {
+                selection_error = Some("归档包含链接或不安全路径，无法选择性解压。".into());
+            }
+            let normalized = entry.path.replace('\\', "/").to_lowercase();
+            let name = normalized.rsplit('/').next().unwrap_or("");
+            let extension = if entry.directory {
+                ""
+            } else {
+                name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
+            };
+            insert
+                .execute(params![
+                    entry.path,
+                    normalized,
+                    size,
+                    entry.directory,
+                    entry.encrypted,
+                    entry.link,
+                    extension
+                ])
                 .map_err(|e| e.to_string())?;
-            if line.len() > 65536 {
-                return Err("归档目录包含过长的条目，无法可靠读取。".into());
-            }
-            let value = line.trim_end_matches(['\r', '\n']);
-            if !body {
-                if value == "----------" {
-                    body = true;
-                }
-                if read == 0 {
-                    return Err("无法识别归档目录格式。".into());
-                }
-                continue;
-            }
-            if value.is_empty() || read == 0 {
-                if entry.path.is_empty() && has_size {
-                    if !unnamed_stream {
-                        return Err("目录条目缺少路径，无法可靠读取。".into());
-                    }
-                    entry.path = "未命名数据流".into();
-                    selection_error = Some("此数据流未保存文件名，请使用整包解压。".into());
-                }
-                if !entry.path.is_empty() {
-                    total_entries += 1;
-                    if total_entries > MAX_ENTRIES {
-                        return Err("归档超过 100 万项索引上限，未生成不完整预览。".into());
-                    }
-                    if entry.size > i64::MAX as u64 {
-                        return Err("无效的条目大小。".into());
-                    }
-                    if !entry.directory {
-                        total_bytes = total_bytes
-                            .checked_add(entry.size)
-                            .ok_or("归档声明大小溢出。")?;
-                    }
-                    if entry.link || !safe_member(&entry.path) {
-                        selection_error = Some("归档包含链接或不安全路径，无法选择性解压。".into());
-                    }
-                    let normalized = entry.path.replace('\\', "/").to_lowercase();
-                    let name = normalized.rsplit('/').next().unwrap_or("");
-                    let extension = if entry.directory {
-                        ""
-                    } else {
-                        name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("")
-                    };
-                    insert
-                        .execute(params![
-                            entry.path,
-                            normalized,
-                            entry.size,
-                            entry.directory,
-                            entry.encrypted,
-                            entry.link,
-                            extension
-                        ])
-                        .map_err(|e| e.to_string())?;
-                    entry = ArchivePreviewEntry::default();
-                    has_size = false;
-                }
-                if read == 0 {
-                    break;
-                }
-                continue;
-            }
-            if let Some(path) = value.strip_prefix("Path = ") {
-                if !entry.path.is_empty() {
-                    return Err("归档目录条目存在歧义，无法可靠读取。".into());
-                }
-                entry.path = path.to_owned();
-            } else if let Some(size) = value.strip_prefix("Size = ") {
-                entry.size = size.parse().map_err(|_| "无效的目录大小。")?;
-                has_size = true;
-            } else if value == "Folder = +"
-                || value
-                    .strip_prefix("Attributes = ")
-                    .is_some_and(|v| v.starts_with('D'))
-            {
-                entry.directory = true;
-            } else if value == "Encrypted = +" {
-                entry.encrypted = true;
-            }
-            if ["Symbolic Link = ", "Hard Link = ", "Copy Link = "]
-                .iter()
-                .any(|prefix| {
-                    value
-                        .strip_prefix(*prefix)
-                        .is_some_and(|target| !target.is_empty())
-                })
-                || value
-                    .strip_prefix("Attributes = ")
-                    .is_some_and(|v| v.split_whitespace().any(|a| a.starts_with('l')))
-            {
-                entry.link = true;
-            }
-        }
+            Ok(())
+        })?;
         drop(insert);
         tx.execute_batch("CREATE INDEX entry_path ON entries(path); CREATE INDEX entry_normalized ON entries(normalized); CREATE INDEX entry_extension ON entries(extension,directory,id);").map_err(|e| e.to_string())?;
         let duplicate: bool = tx
@@ -491,7 +428,7 @@ mod tests {
     #[test]
     fn unnamed_streams_are_visible_but_not_selectable_and_empty_link_fields_are_plain_files() {
         let listing = ArchivePreviewIndex::from_listing_with_stream(
-            b"Type = xz\n\n----------\nSize = 2048\nPacked Size = 100\n".as_slice(),
+            crate::tools::seven_zip_listing::UNNAMED_STREAM_LISTING.as_bytes(),
             tempfile::tempdir().unwrap(),
             &CancellationToken::default(),
             true,

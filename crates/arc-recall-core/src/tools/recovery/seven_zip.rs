@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::super::runner::{CancellationToken, ProcessOutput, ProcessRequest};
+use super::super::seven_zip_listing::{ListingUse, read_entries};
 use super::{
     ArchiveFormat, RecoveryError, RecoveryInput, RecoveryOperation, RecoveryPhase,
     RecoveryToolPaths, RecoveryUpdate, ensure_not_cancelled, is_password_rejection,
@@ -371,52 +372,21 @@ pub(super) fn parse_seven_zip_extraction_budget(
         ));
     }
 
-    let mut inside_entries = false;
-    let mut saw_separator = false;
-    let mut entry_count = 0u64;
-    let mut total_bytes = 0u64;
-    let mut entry_has_name = false;
-    let mut entry_has_size = false;
-    for line in output.stdout.lines() {
-        let line = line.trim();
-        if line == "----------" {
-            inside_entries = true;
-            saw_separator = true;
-            continue;
-        }
-        if !inside_entries {
-            continue;
-        }
-        if line.is_empty() {
-            entry_has_name = false;
-            entry_has_size = false;
-            continue;
-        }
-        if line.strip_prefix("Path = ").is_some() {
-            entry_count = entry_count.saturating_add(1);
-            entry_has_name = true;
-        } else if let Some(size) = line.strip_prefix("Size = ") {
-            if !entry_has_name && !entry_has_size {
-                entry_count = entry_count.saturating_add(1);
-            }
-            entry_has_size = true;
-            let size = size.trim().parse::<u64>().map_err(|_| {
-                RecoveryError::Message("7-Zip 返回了无法解析的归档展开大小。".into())
-            })?;
-            total_bytes = total_bytes.saturating_add(size);
-        }
-    }
-
-    if !saw_separator {
-        return Err(RecoveryError::Message(
-            "7-Zip 未返回可验证的归档条目清单。".into(),
-        ));
-    }
-
-    Ok(ArchiveExtractionBudget {
-        entry_count,
-        total_bytes,
-    })
+    let mut budget = ArchiveExtractionBudget {
+        entry_count: 0,
+        total_bytes: 0,
+    };
+    read_entries(
+        output.stdout.as_bytes(),
+        ListingUse::ExtractionBudget,
+        |entry| {
+            budget.entry_count = budget.entry_count.saturating_add(1);
+            budget.total_bytes = budget.total_bytes.saturating_add(entry.size.unwrap_or(0));
+            Ok(())
+        },
+    )
+    .map_err(RecoveryError::Message)?;
+    Ok(budget)
 }
 
 #[cfg(test)]

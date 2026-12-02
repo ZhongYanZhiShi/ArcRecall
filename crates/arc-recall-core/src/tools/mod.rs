@@ -7,6 +7,7 @@ mod hashcat;
 mod install_io;
 mod john;
 mod preview;
+mod seven_zip_listing;
 pub mod volume_diagnostics;
 pub use folder_scan::{FolderScanResult, scan_archive_folder};
 mod recovery;

@@ -40,6 +40,25 @@ fn parses_seven_zip_entry_and_size_budget() {
 }
 
 #[test]
+fn extraction_budget_counts_all_declared_sizes_in_compact_listings() {
+    let output = ProcessOutput {
+        stdout: "----------\nSize = 2\nPath = 目录\nFolder = +\nSize = 3\nSize = 4\n".into(),
+        stderr: String::new(),
+        success: true,
+        exit_code: Some(0),
+        stdout_truncated: false,
+        stderr_truncated: false,
+    };
+    assert_eq!(
+        parse_seven_zip_extraction_budget(&output).unwrap(),
+        ArchiveExtractionBudget {
+            entry_count: 2,
+            total_bytes: 9
+        }
+    );
+}
+
+#[test]
 fn rejects_truncated_seven_zip_budget_output() {
     let output = ProcessOutput {
         exit_code: Some(0),
@@ -58,7 +77,7 @@ fn unnamed_stream_consumes_one_entry_in_extraction_budget() {
     let output = ProcessOutput {
         exit_code: Some(0),
         success: true,
-        stdout: "Type = xz\n----------\nSize = 2048\nPacked Size = 100\n".into(),
+        stdout: crate::tools::seven_zip_listing::UNNAMED_STREAM_LISTING.into(),
         stderr: String::new(),
         stdout_truncated: false,
         stderr_truncated: false,
