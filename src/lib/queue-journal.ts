@@ -67,58 +67,141 @@ export function createQueueMemory<Item>(adapter: {
   load: () => Promise<{ enabled: boolean; items: Item[] }>
   save: (enabled: boolean, items: Item[]) => Promise<void>
 }) {
+  type Failure = "load" | "enable" | "disable" | "save"
   let state = {
     ready: false,
     enabled: false,
     saving: false,
     restored: 0,
     error: null as string | null,
+    failure: null as Failure | null,
   }
   let initialization: Promise<void> | undefined
   let transition: Promise<void> | undefined
-  let writes = Promise.resolve()
-  let previous = ""
+  let writing: Promise<void> | undefined
+  let confirmed: string | undefined
+  let observed: string | undefined
   const listeners = new Set<() => void>()
   const publish = (update: Partial<typeof state>) => {
     state = { ...state, ...update }
     listeners.forEach((listener) => listener())
   }
-  const save = (enabled: boolean, items: Item[], serialized: string) => {
-    previous = serialized
-    const next = writes.catch(() => {}).then(() => adapter.save(enabled, items))
-    writes = next
+
+  async function load() {
+    publish({ ready: false })
+    try {
+      const journal = await adapter.load()
+      // restore rejects a non-empty session, preserving edits after a read failure.
+      if (journal.enabled) adapter.restore(journal.items)
+      confirmed = JSON.stringify(adapter.capture())
+      observed = confirmed
+      publish({
+        enabled: journal.enabled,
+        restored: journal.items.length,
+        ready: true,
+        error: null,
+        failure: null,
+      })
+    } catch (error) {
+      publish({ ready: true, error: String(error), failure: "load" })
+    }
+  }
+
+  function capture() {
+    const items = adapter.capture()
+    return { items, serialized: JSON.stringify(items) }
+  }
+
+  async function write(
+    enabled: boolean,
+    failure: Failure,
+    { items, serialized } = capture()
+  ) {
+    observed = serialized
     publish({ saving: true })
-    void next.then(
+    try {
+      await adapter.save(enabled, items)
+      confirmed = enabled ? serialized : undefined
+      publish({
+        enabled,
+        restored: enabled ? state.restored : 0,
+        error: null,
+        failure: null,
+      })
+    } catch (error) {
+      // The file may have changed even if the acknowledgement was lost.
+      confirmed = undefined
+      publish({ error: String(error), failure })
+      throw error
+    } finally {
+      publish({ saving: false })
+    }
+  }
+
+  // Capture again after each write, even if edits reverted to an older value.
+  function saveChanges(snapshot = capture()): Promise<void> | undefined {
+    if (writing) return writing
+    if (confirmed === snapshot.serialized) return
+    writing = write(true, "save", snapshot).then(
       () => {
-        if (writes === next) publish({ saving: false, error: null })
+        writing = undefined
+        return saveChanges()
       },
-      (error: unknown) => {
-        if (writes === next) publish({ saving: false, error: String(error) })
+      (error) => {
+        writing = undefined
+        throw error
       }
     )
-    return next
+    return writing
   }
-  const saveChanges = () => {
-    const items = adapter.capture()
-    const serialized = JSON.stringify(items)
-    if (serialized !== previous) return save(true, items, serialized)
-  }
-  const onQueueChange = () => {
-    if (state.ready && state.enabled) void saveChanges()?.catch(() => {})
-  }
-  adapter.subscribe(onQueueChange)
+
+  adapter.subscribe(() => {
+    if (state.ready && state.enabled && state.failure !== "disable") {
+      // Status polling and stop controls can notify without changing persisted data.
+      const current = capture()
+      if (current.serialized === observed) return
+      observed = current.serialized
+      void saveChanges(current)?.catch(() => {})
+    }
+  })
 
   async function changePreference(enabled: boolean) {
-    const items = adapter.capture()
-    await save(enabled, items, JSON.stringify(items))
-    publish({ enabled, restored: enabled ? state.restored : 0 })
-    // Queue edits can arrive during both the first write and any catch-up write.
-    while (enabled) {
+    if (writing) await writing.catch(() => {})
+    await write(enabled, enabled ? "enable" : "disable")
+    if (enabled) await saveChanges()
+  }
+
+  async function setEnabled(enabled: boolean) {
+    while (transition) await transition.catch(() => {})
+    if (!state.ready) return
+    if ((state.failure === "load" || state.failure === "disable") && enabled)
+      throw new Error(state.error!)
+    publish({ ready: false })
+    transition = changePreference(enabled)
+    try {
+      await transition
+    } finally {
+      transition = undefined
+      publish({ ready: true })
+    }
+  }
+
+  async function flush(): Promise<boolean> {
+    if (!state.ready) {
+      initialization ??= load()
+      await initialization
+    }
+    for (;;) {
+      while (transition) await transition
+      if (state.failure && state.failure !== "save")
+        throw new Error(state.error!)
+      if (!state.enabled) return false
       const pending = saveChanges()
-      if (!pending) break
+      if (!pending) return true
       await pending
     }
   }
+
   return {
     getSnapshot: () => state,
     subscribe(listener: () => void) {
@@ -128,41 +211,24 @@ export function createQueueMemory<Item>(adapter: {
       }
     },
     initialize() {
-      initialization ??= adapter
-        .load()
-        .then((journal) => {
-          if (journal.enabled) adapter.restore(journal.items)
-          previous = JSON.stringify(adapter.capture())
-          publish({
-            enabled: journal.enabled,
-            restored: journal.items.length,
-            ready: true,
-          })
-        })
-        .catch((error: unknown) => {
-          publish({ ready: true, error: String(error) })
-        })
+      initialization ??= load()
       return initialization
     },
-    async setEnabled(enabled: boolean) {
-      while (transition) await transition.catch(() => {})
-      if (!state.ready) return
-      publish({ ready: false })
-      transition = changePreference(enabled)
-      try {
-        await transition
-      } finally {
-        transition = undefined
-        publish({ ready: true })
-        onQueueChange()
+    async retry() {
+      if (!state.ready || state.saving) return
+      switch (state.failure) {
+        case "load":
+          initialization = load()
+          return initialization
+        case "enable":
+          return setEnabled(true)
+        case "disable":
+          return setEnabled(false)
+        case "save":
+          await flush()
       }
     },
-    async flush() {
-      await initialization
-      if (transition) await transition
-      if (!state.enabled) return false
-      await writes
-      return true
-    },
+    setEnabled,
+    flush,
   }
 }

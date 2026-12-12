@@ -101,7 +101,14 @@ export function FolderScanImport({
       if (!additions.length) throw new Error("所选归档均已在队列中。")
       recoveryQueue.enqueue(additions, options)
       setSelected(new Set())
-      await recoveryQueueJournal.flush()
+      try {
+        await recoveryQueueJournal.flush()
+      } catch (reason) {
+        setError(
+          `已加入本次队列，队列记忆保存失败。请在任务记忆中重试保存。${String(reason)}`
+        )
+        return
+      }
       toast.success(`已加入 ${additions.length} 个归档，请确认队列后开始。`)
       setOpen(false)
     } catch (e) {

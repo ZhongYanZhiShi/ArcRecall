@@ -21,7 +21,11 @@ export function QueueMemoryPanel({ disabled }: { disabled: boolean }) {
           type="checkbox"
           checked={journal.enabled}
           disabled={
-            disabled || !journal.ready || journal.saving || !isDesktopRuntime()
+            disabled ||
+            !journal.ready ||
+            journal.saving ||
+            journal.failure === "load" ||
+            !isDesktopRuntime()
           }
           onChange={(event) => {
             void recoveryQueueJournal
@@ -49,7 +53,19 @@ export function QueueMemoryPanel({ disabled }: { disabled: boolean }) {
           <Button
             size="xs"
             variant="outline"
-            disabled={disabled || journal.saving}
+            disabled={disabled || !journal.ready || journal.saving}
+            onClick={() => void recoveryQueueJournal.retry().catch(() => {})}
+          >
+            {journal.failure === "load"
+              ? "重新读取"
+              : journal.failure === "disable"
+                ? "重试关闭"
+                : "重试保存"}
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={disabled || !journal.ready || journal.saving}
             onClick={() => {
               void recoveryQueueJournal.setEnabled(false).catch(() => {})
             }}

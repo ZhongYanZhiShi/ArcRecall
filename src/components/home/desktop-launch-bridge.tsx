@@ -28,6 +28,7 @@ export function DesktopLaunchBridge({
     nav.current = onOpenExtract
   }, [onOpenExtract])
   const handled = React.useRef(new Set<string>())
+  const queued = React.useRef(new Map<string, "saving" | "saved">())
   React.useEffect(() => {
     if (!isDesktopRuntime()) return
     let busy = false,
@@ -51,10 +52,26 @@ export function DesktopLaunchBridge({
           if (request.action === "focus") {
             await ack()
           } else if (request.action === "queue") {
-            if (recoveryQueue.getSnapshot().running) continue
-            recoveryQueue.enqueue([request.path])
-            await recoveryQueueJournal.flush()
-            await ack()
+            if (!queued.current.has(request.id)) {
+              const memory = recoveryQueueJournal.getSnapshot()
+              if (
+                recoveryQueue.getSnapshot().running ||
+                !memory.ready ||
+                memory.failure === "load"
+              )
+                continue
+              recoveryQueue.enqueue([request.path])
+              queued.current.set(request.id, "saving")
+            }
+            if (queued.current.get(request.id) === "saving") {
+              await recoveryQueueJournal.flush()
+              queued.current.set(request.id, "saved")
+            }
+            if (!active) return
+            await invoke("desktop_launch_ack", { id: request.id })
+            handled.current.add(request.id)
+            queued.current.delete(request.id)
+            setError("")
             nav.current()
             toast.success("已从资源管理器加入解压队列。")
           } else if (request.action === "check") {
@@ -78,7 +95,7 @@ export function DesktopLaunchBridge({
       }
     }
     void poll()
-    const timer = setInterval(() => void poll(), 1500)
+    const timer = setInterval(poll, 1500)
     return () => {
       active = false
       clearInterval(timer)

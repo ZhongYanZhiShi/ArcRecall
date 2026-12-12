@@ -179,9 +179,16 @@ export function TaskRecordsPanel({
       if (!recoveryQueueJournal.getSnapshot().ready)
         throw new Error("队列设置正在保存，请稍后重试。")
       recoveryQueue.enqueue(plan.paths, plan.options)
-      await recoveryQueueJournal.flush()
       setPassword("")
       setSelected(null)
+      try {
+        await recoveryQueueJournal.flush()
+      } catch (reason) {
+        toast.warning(
+          `已加入本次解压队列，队列记忆保存失败。请到解压页重试保存。${String(reason)}`
+        )
+        return
+      }
       toast.success("已加入解压队列，请到解压页确认并开始。")
     } catch (reason) {
       setError(String(reason))

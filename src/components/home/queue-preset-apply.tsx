@@ -126,8 +126,15 @@ export function QueuePresetApply({
                     dictionaryGroup: preset.dictionaryGroup,
                     openWhenDone: preset.openWhenDone,
                   })
-                  await recoveryQueueJournal.flush()
                   setOpen(false)
+                  try {
+                    await recoveryQueueJournal.flush()
+                  } catch (reason) {
+                    toast.warning(
+                      `预设已应用，队列记忆保存失败。请在任务记忆中重试保存。${String(reason)}`
+                    )
+                    return
+                  }
                   toast.success(
                     `已为 ${count} 个等待项应用预设「${preset.name}」`
                   )

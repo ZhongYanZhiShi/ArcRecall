@@ -367,7 +367,19 @@ export function createRecoveryQueue(api: QueueApi) {
             const name =
               analysis.suggestedOutputDirectory.split(/[\\/]/).pop() ||
               "archive"
-            const remembered = await api.checkpoint?.()
+            let remembered
+            try {
+              remembered = await api.checkpoint?.()
+            } catch (error) {
+              // Storage failures affect the whole batch, not this archive.
+              patch(
+                item.id,
+                { state: "waiting" },
+                { error: `队列记忆保存失败：${message(error)}` }
+              )
+              paused = true
+              break
+            }
             if (snapshot.stopping) {
               patch(item.id, { state: "waiting" })
               break
@@ -446,7 +458,7 @@ export function createRecoveryQueue(api: QueueApi) {
         try {
           await api.checkpoint?.()
         } catch (error) {
-          publish({ error: `任务记录保存失败：${message(error)}` })
+          publish({ error: `队列记忆保存失败：${message(error)}` })
         }
       }
     },

@@ -3,6 +3,99 @@ import test from "node:test"
 import { createRecoveryQueue } from "../src/lib/recovery-queue.ts"
 import { createQueueJournal, journalItems } from "../src/lib/queue-journal.ts"
 import { buildRecoveryReport } from "../src/lib/recovery-report.ts"
+import { sourceHarness } from "./helpers/source-harness.mjs"
+
+test("资源管理器重复轮询在写入、确认各失败一次后仅加入一项", async (t) => {
+  let poll
+  t.mock.method(globalThis, "setInterval", (fn) => {
+    poll = fn
+    return 1
+  })
+  let stored = [],
+    writes = 0,
+    acks = 0
+  const harness = sourceHarness({
+    "@/lib/runtime": { isDesktopRuntime: () => true },
+    "@/lib/recovery": {},
+    "@tauri-apps/api/core": {
+      invoke: async (command, args) => {
+        if (command === "recovery_queue_load")
+          return { version: 1, enabled: true, items: [] }
+        if (command === "desktop_launch_list")
+          return [{ id: "1", action: "queue", path: "C:/资料.zip" }]
+        if (command === "recovery_queue_save") {
+          if (++writes === 1) throw Error("暂时无法写入")
+          stored = structuredClone(args.items)
+          return
+        }
+        if (command === "desktop_launch_ack") {
+          if (++acks === 1) throw Error("暂时无法确认")
+          return
+        }
+        throw Error(command)
+      },
+    },
+  })
+  const { DesktopLaunchBridge } = harness.load(
+    "src/components/home/desktop-launch-bridge.tsx"
+  )
+  const { recoveryQueue } = harness.load("src/lib/recovery-queue-session.ts")
+  harness.render(DesktopLaunchBridge, { onOpenExtract: () => {} })
+  await new Promise(setImmediate)
+  assert.equal(acks, 0)
+  await poll()
+  assert.equal(acks, 1)
+  assert.equal(harness.notifications.length, 0)
+  assert.deepEqual(
+    stored.map((item) => item.path),
+    ["C:/资料.zip"]
+  )
+  recoveryQueue.clear()
+  await poll()
+  await poll()
+  assert.equal(acks, 2)
+  assert.equal(harness.notifications.length, 1)
+  assert.equal(recoveryQueue.getSnapshot().items.length, 0)
+})
+
+test("保存确认等待写入期间的编辑，恢复原内容仍覆盖中间快照", async () => {
+  const queue = createRecoveryQueue(queueApi())
+  const first = Promise.withResolvers(),
+    second = Promise.withResolvers()
+  const entered = Promise.withResolvers(),
+    again = Promise.withResolvers()
+  let stored = [],
+    count = 0
+  const journal = createQueueJournal(queue, {
+    load: async () => ({ enabled: true, items: [] }),
+    save: async (_, items) => {
+      if (++count === 1) {
+        entered.resolve()
+        await first.promise
+      } else {
+        again.resolve()
+        await second.promise
+      }
+      stored = items
+    },
+  })
+  await journal.initialize()
+  queue.enqueue(["文档.zip"])
+  const flush = journal.flush()
+  await entered.promise
+  await new Promise(setImmediate)
+  queue.clear()
+  first.resolve()
+  await again.promise
+  const pending = await Promise.race([
+    flush.then(() => false),
+    new Promise((resolve) => setImmediate(() => resolve(true))),
+  ])
+  second.resolve()
+  await flush
+  assert.ok(pending)
+  assert.deepEqual(stored, [])
+})
 
 test("队列记忆保留字典范围但排除重试密码", () => {
   const rows = journalItems({
@@ -179,15 +272,19 @@ test("记录写入失败时不得启动原生任务，关闭记录后仍可执�
   await journal.initialize()
   await journal.setEnabled(true)
   fail = true
-  queue.enqueue(["a.zip"])
+  queue.enqueue(["a.zip", "b.zip"])
   await queue.start({})
   assert.equal(starts, 0)
+  assert.deepEqual(
+    queue.getSnapshot().items.map((item) => item.state),
+    ["waiting", "waiting"]
+  )
   assert.match(journal.getSnapshot().error, /disk full/)
   fail = false
   await journal.setEnabled(false)
   queue.retryFailed()
   await queue.start({})
-  assert.equal(starts, 1)
+  assert.equal(starts, 2)
 })
 
 test("单项恢复不会启动队列内其他等待项，重试已在队列中的归档只执行一次", async () => {
@@ -207,6 +304,47 @@ test("单项恢复不会启动队列内其他等待项，重试已在队列中�
   assert.equal(starts.length, 1)
   assert.equal(starts[0].outputDirectory, "C:/out")
   assert.equal(queue.getSnapshot().items[1].state, "waiting")
+})
+
+test("记忆读取和开关写入失败时保留原数据，重试执行相应操作", async () => {
+  const queue = createRecoveryQueue(queueApi())
+  let unreadable = true
+  let writable = false
+  let stored = {
+    enabled: true,
+    items: [{ id: 1, path: "保存的归档.zip", state: "waiting" }],
+  }
+  const journal = createQueueJournal(queue, {
+    load: async () => {
+      if (unreadable) throw Error("版本未知")
+      return stored
+    },
+    save: async (enabled, items) => {
+      if (!writable) throw Error("无法保存")
+      stored = { enabled, items: enabled ? structuredClone(items) : [] }
+    },
+  })
+  await journal.initialize()
+  await assert.rejects(journal.setEnabled(true), /版本未知/)
+  await assert.rejects(journal.flush(), /版本未知/)
+  unreadable = false
+  await journal.retry()
+  assert.equal(queue.getSnapshot().items[0].path, "保存的归档.zip")
+  await assert.rejects(journal.setEnabled(false), /无法保存/)
+  writable = true
+  queue.clear()
+  await assert.rejects(journal.flush(), /无法保存/)
+  assert.equal(stored.items.length, 1)
+  await journal.retry()
+  assert.deepEqual(stored, { enabled: false, items: [] })
+  writable = false
+  await assert.rejects(journal.setEnabled(true), /无法保存/)
+  queue.enqueue(["新归档.zip"])
+  writable = true
+  await journal.retry()
+  assert.equal(stored.enabled, true)
+  assert.equal(stored.items[0].path, "新归档.zip")
+  assert.equal(journal.getSnapshot().error, null)
 })
 
 test("关闭记忆期间的队列变化不会重新创建记录，启用期间的变化会补写", async () => {

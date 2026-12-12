@@ -68,6 +68,7 @@ export function CompressionQueuePanel({
                 disabled={
                   !isDesktopRuntime() ||
                   !memory.ready ||
+                  memory.failure === "load" ||
                   memory.saving ||
                   snapshot.running ||
                   disabled
@@ -85,9 +86,35 @@ export function CompressionQueuePanel({
               {memory.restored > 0 ? `已恢复 ${memory.restored} 项。` : ""}
             </p>
             {memory.error && (
-              <p role="alert" className="text-sm text-destructive">
-                队列保存失败：{memory.error}
-              </p>
+              <div role="alert" className="space-y-2 text-sm text-destructive">
+                <p>队列记忆读写失败：{memory.error}</p>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={!memory.ready || memory.saving || snapshot.running}
+                  onClick={() => invoke(() => compressionQueueMemory.retry())}
+                >
+                  {memory.failure === "load"
+                    ? "重新读取"
+                    : memory.failure === "disable"
+                      ? "重试关闭"
+                      : "重试保存"}
+                </Button>
+                {memory.failure === "load" || memory.failure === "enable" ? (
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    disabled={
+                      !memory.ready || memory.saving || snapshot.running
+                    }
+                    onClick={() =>
+                      invoke(() => compressionQueueMemory.setEnabled(false))
+                    }
+                  >
+                    关闭并清除压缩队列记忆
+                  </Button>
+                ) : null}
+              </div>
             )}
             {(error || snapshot.error) && (
               <p role="alert" className="text-sm text-destructive">
