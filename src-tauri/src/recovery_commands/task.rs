@@ -29,7 +29,7 @@ impl RecoveryTaskHandle {
 
     pub(super) fn request_cancel(&self) -> Result<bool, String> {
         let mut status = self.status.lock().map_err(|error| error.to_string())?;
-        if !status.running {
+        if !status.running || status.phase == RecoveryPhase::SavingRecord {
             return Ok(false);
         }
         self.cancellation.cancel();
@@ -165,6 +165,8 @@ pub(crate) struct RecoveryTaskStatus {
     pub(super) archive_format_label: String,
     pub(super) engine: Option<String>,
     pub(super) message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) save_warning: Option<String>,
     pub(super) candidate_count: u64,
     pub(super) attempted_count: u64,
     pub(super) started_at_ms: u64,
@@ -198,6 +200,16 @@ pub(crate) struct RecoveryTaskStatus {
 }
 
 impl RecoveryTaskStatus {
+    pub(super) fn add_save_warning(&mut self, warning: &str) {
+        let warnings = self.save_warning.get_or_insert_with(String::new);
+        if !warnings.is_empty() {
+            warnings.push(' ');
+        }
+        warnings.push_str(warning);
+        self.message.push(' ');
+        self.message.push_str(warning);
+    }
+
     pub(super) fn record(&self) -> arc_recall_core::task_records::TaskRecord {
         arc_recall_core::task_records::TaskRecord {
             archive_tree: self.archive_tree.clone(),
@@ -268,7 +280,45 @@ impl RecoveryTaskCompletionGuard {
         self
     }
 
-    pub(super) fn mark_finalized(&mut self) {
+    // Keep a readable, non-cancellable status while the worker prepares and
+    // persists the result. Only the worker owns the pending terminal snapshot.
+    pub(super) fn begin_saving(&self) -> RecoveryTaskStatus {
+        let mut live = self.status.lock().unwrap_or_else(|p| p.into_inner());
+        live.elapsed_ms = current_time_ms().saturating_sub(live.started_at_ms);
+        live.dictionary_progress = None;
+        live.hashcat_progress = None;
+        let finished = live.clone();
+        live.phase = RecoveryPhase::SavingRecord;
+        live.message = "正在保存任务记录…".into();
+        live.running = true;
+        live.completed = false;
+        finished
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        mut finished: RecoveryTaskStatus,
+        persist_queue: impl FnOnce(bool, bool) -> Result<(), String>,
+    ) {
+        finished.running = false;
+        finished.completed = true;
+        if persist_queue(finished.success, finished.cancelled).is_err() {
+            finished.add_save_warning("队列状态保存失败，下次启动请核对输出后再运行。");
+        }
+        if let Some(path) = self.record_path.take() {
+            let result =
+                arc_recall_core::task_records::TaskRecordStore::open(&path).and_then(|store| {
+                    store.save_for_session(
+                        &finished.record(),
+                        self.work_directory.parent().unwrap_or(&self.work_directory),
+                    )
+                });
+            if result.is_err() {
+                finished.add_save_warning("任务记录保存失败，请保留当前结果。");
+            }
+        }
+        append_current_recovery_event(&mut finished);
+        *self.status.lock().unwrap_or_else(|p| p.into_inner()) = finished;
         self.finalized = true;
     }
 }
@@ -276,42 +326,15 @@ impl RecoveryTaskCompletionGuard {
 impl Drop for RecoveryTaskCompletionGuard {
     fn drop(&mut self) {
         if !self.finalized {
-            let mut status = match self.status.lock() {
-                Ok(status) => status,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut status = self.begin_saving();
             if status.running {
                 status.failure_kind = Some(RecoveryFailureKind::Other);
                 status.failure_phase = Some(status.phase);
-                status.running = false;
-                status.dictionary_progress = None;
-                status.completed = true;
                 status.success = false;
                 status.phase = RecoveryPhase::Failed;
                 status.message = "后台恢复任务异常终止，已自动停止并清理临时文件。".into();
-                status.elapsed_ms = current_time_ms().saturating_sub(status.started_at_ms);
             }
-        }
-        if let Some(path) = &self.record_path {
-            let record = self
-                .status
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record();
-            let result =
-                arc_recall_core::task_records::TaskRecordStore::open(path).and_then(|store| {
-                    store.save_for_session(
-                        &record,
-                        self.work_directory.parent().unwrap_or(&self.work_directory),
-                    )
-                });
-            if result.is_err() {
-                self.status
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .message
-                    .push_str(" 任务记录保存失败，请保留当前结果。");
-            }
+            self.finish(status, |_, _| Ok(()));
         }
         let _ = std::fs::remove_dir_all(&self.work_directory);
     }
@@ -492,19 +515,6 @@ pub(super) fn update_recovery_preparation(
     append_current_recovery_event(&mut status);
 }
 
-pub(super) fn persist_recovery_completion(
-    status: &Mutex<RecoveryTaskStatus>,
-    persist: impl FnOnce(bool, bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let (success, cancelled) = {
-        let status = status.lock().map_err(|error| error.to_string())?;
-        (status.success, status.cancelled)
-    };
-    // A checkpoint may wait for another writer or fsync. Status polling and
-    // native window events must not wait for that I/O while holding this lock.
-    persist(success, cancelled)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,6 +554,7 @@ mod tests {
             archive_format_label: "7z".into(),
             engine: None,
             message: "test".into(),
+            save_warning: None,
             candidate_count: 0,
             attempted_count: 0,
             started_at_ms: current_time_ms(),
@@ -604,34 +615,39 @@ mod tests {
 
     #[test]
     fn completion_checkpoint_does_not_block_status_reads_while_persisting() {
-        let mut completed = test_recovery_status();
-        completed.running = false;
-        completed.completed = true;
-        completed.success = true;
-        let status = Mutex::new(completed);
-        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|scope| {
-            let status = &status;
-            let worker = scope.spawn(move || {
-                persist_recovery_completion(status, |success, cancelled| {
-                    assert!(success && !cancelled);
-                    entered_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    Err("checkpoint failed".into())
-                })
-            });
-            entered_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .unwrap();
-            let readable = status.try_lock().is_ok();
-            release_tx.send(()).unwrap();
-            assert_eq!(worker.join().unwrap().unwrap_err(), "checkpoint failed");
-            assert!(
-                readable,
-                "status polling must remain available during disk I/O"
-            );
+        let directory = tempfile::tempdir().unwrap();
+        let task = RecoveryTaskHandle {
+            id: "test".into(),
+            cancellation: CancellationToken::default(),
+            status: Arc::new(Mutex::new(test_recovery_status())),
+        };
+        let mut guard = RecoveryTaskCompletionGuard::new(
+            Arc::clone(&task.status),
+            directory.path().join("work"),
+        )
+        .with_record_path(directory.path().to_path_buf());
+        let mut finished = guard.begin_saving();
+        finished.phase = RecoveryPhase::Completed;
+        finished.success = true;
+        finished.output_directory = "output".into();
+        guard.finish(finished, |success, cancelled| {
+            assert!(success && !cancelled);
+            let live = task
+                .status
+                .try_lock()
+                .expect("polling must remain available");
+            assert!(live.running && !live.completed);
+            assert_eq!(live.phase, RecoveryPhase::SavingRecord);
+            drop(live);
+            assert!(!task.request_cancel().unwrap());
+            assert!(!task.cancellation.is_cancelled());
+            Err("checkpoint failed".into())
         });
+        let published = task.status.lock().unwrap();
+        assert!(!published.running && published.completed && published.success);
+        assert_eq!(published.output_directory, "output");
+        let warning = published.save_warning.as_deref().unwrap();
+        assert!(warning.contains("队列状态保存失败") && warning.contains("任务记录保存失败"));
     }
 
     #[test]
@@ -662,14 +678,18 @@ mod tests {
         let blocked = done_rx
             .recv_timeout(std::time::Duration::from_millis(200))
             .is_err();
-        let readable = status.try_lock().is_ok();
+        let readable = status.try_lock().map(|s| (s.running, s.completed)).ok();
         connection.execute_batch("ROLLBACK").unwrap();
         worker.join().unwrap();
         assert!(
             blocked,
             "the database write should wait for the exclusive transaction"
         );
-        assert!(readable, "status polling must not wait for the database");
+        assert_eq!(
+            readable,
+            Some((true, false)),
+            "polling must stay available and completion must wait for the database"
+        );
         assert_eq!(
             TaskRecordStore::open(&database)
                 .unwrap()

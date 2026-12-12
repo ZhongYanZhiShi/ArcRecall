@@ -553,16 +553,26 @@ export function ExtractPage({
     null
   )
   const handleCancel = React.useCallback(async () => {
-    if (!activeTask?.running || cancelRequest.current === activeTask.taskId) {
+    if (
+      !activeTask?.running ||
+      activeTask.phase === "savingRecord" ||
+      cancelRequest.current === activeTask.taskId
+    ) {
       return
     }
     const taskId = activeTask.taskId
     cancelRequest.current = taskId
     setCancellingTaskId(taskId)
     try {
-      await cancelRecovery(taskId)
+      if (!(await cancelRecovery(taskId))) {
+        if (cancelRequest.current === taskId) cancelRequest.current = null
+        setCancellingTaskId((current) => (current === taskId ? null : current))
+        return
+      }
       setTask((current) =>
-        current?.taskId === taskId && current.running
+        current?.taskId === taskId &&
+        current.running &&
+        current.phase !== "savingRecord"
           ? { ...current, message: "正在停止外部引擎…" }
           : current
       )
@@ -836,6 +846,7 @@ export function ExtractPage({
       handlePickOutputDir={handlePickOutputDir}
       handleComputeModeChange={handleComputeModeChange}
       handleStart={handleStart}
+      savingRecord={activeTask?.phase === "savingRecord"}
       handleCancel={handleCancel}
       cancelling={Boolean(
         activeTask?.running && cancellingTaskId === activeTask.taskId

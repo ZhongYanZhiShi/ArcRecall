@@ -22,8 +22,8 @@ use crate::task_coordination::TaskStartReservation;
 use crate::{AppState, current_time_ms, ensure_no_active_archive_task, write_log};
 use task::{
     RecoveryResumeContext, RecoveryTaskCompletionGuard, RecoveryTaskEvent, accumulate_timing,
-    append_current_recovery_event, append_recovery_update_event, catch_recovery_panic,
-    persist_recovery_completion, recovery_failure_kind, update_recovery_preparation,
+    append_recovery_update_event, catch_recovery_panic, recovery_failure_kind,
+    update_recovery_preparation,
 };
 
 pub(crate) use task::{RecoveryTaskHandle, RecoveryTaskStatus};
@@ -322,6 +322,7 @@ async fn recovery_start_inner(
         archive_format_label: analysis.format_label.clone(),
         engine: None,
         message: initial_message,
+        save_warning: None,
         candidate_count: 0,
         attempted_count: 0,
         started_at_ms,
@@ -587,6 +588,7 @@ async fn recovery_start_inner(
         });
         // Persistence can wait on SQLite or the OS credential provider. Keep
         // status readable until it is ready to publish the final result.
+        let mut task_status = completion_guard.begin_saving();
         let (history_save, dictionary_update_failed_count) = match &outcome {
             Ok(result) if result.root.success => {
                 if let Ok(mut status) = status_for_worker.lock() {
@@ -605,218 +607,201 @@ async fn recovery_start_inner(
             }
             _ => (Default::default(), 0),
         };
-        let mut task_status = match status_for_worker.lock() {
-            Ok(status) => status,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        {
-            task_status.running = false;
-            task_status.dictionary_progress = None;
-            task_status.completed = true;
-            task_status.elapsed_ms = current_time_ms().saturating_sub(task_status.started_at_ms);
-            match outcome {
-                Ok(result) => {
-                    task_status.resume = (result.root.success
-                        && !result.skipped_scan_directories.is_empty())
-                    .then(|| {
-                        Arc::new(RecoveryResumeContext {
-                            analysis: analysis_for_history.clone(),
-                            result: result.clone(),
-                        })
-                    });
-                    task_status.skipped_scan_directories = result
-                        .skipped_scan_directories
-                        .iter()
-                        .map(|directory| path_for_display(&directory.path))
-                        .collect();
-                    task_status.archive_tree =
-                        task::archive_tree(&task_status.archive_path, &result);
-                    task_status.content_directories = result
-                        .content_directories
-                        .iter()
-                        .map(|path| path_for_display(path))
-                        .collect();
-                    task_status.success = result.root.success
-                        && !result.root.cancelled
-                        && !result.budget_limit_reached;
-                    task_status.budget_limit_reached = result.budget_limit_reached;
-                    task_status.cancelled = result.root.cancelled;
-                    task_status.phase = if result.root.cancelled {
-                        RecoveryPhase::Cancelled
-                    } else if result.budget_limit_reached {
-                        RecoveryPhase::Failed
-                    } else if result.root.success {
-                        RecoveryPhase::Completed
+        match outcome {
+            Ok(result) => {
+                task_status.resume = (result.root.success
+                    && !result.skipped_scan_directories.is_empty())
+                .then(|| {
+                    Arc::new(RecoveryResumeContext {
+                        analysis: analysis_for_history.clone(),
+                        result: result.clone(),
+                    })
+                });
+                task_status.skipped_scan_directories = result
+                    .skipped_scan_directories
+                    .iter()
+                    .map(|directory| path_for_display(&directory.path))
+                    .collect();
+                task_status.archive_tree = task::archive_tree(&task_status.archive_path, &result);
+                task_status.content_directories = result
+                    .content_directories
+                    .iter()
+                    .map(|path| path_for_display(path))
+                    .collect();
+                task_status.success =
+                    result.root.success && !result.root.cancelled && !result.budget_limit_reached;
+                task_status.budget_limit_reached = result.budget_limit_reached;
+                task_status.cancelled = result.root.cancelled;
+                task_status.phase = if result.root.cancelled {
+                    RecoveryPhase::Cancelled
+                } else if result.budget_limit_reached {
+                    RecoveryPhase::Failed
+                } else if result.root.success {
+                    RecoveryPhase::Completed
+                } else {
+                    RecoveryPhase::Exhausted
+                };
+                task_status.engine = result.root.engine.clone();
+                task_status.message = result.root.message;
+                if history_save.failed_count > 0 {
+                    task_status.add_save_warning(&format!(
+                        "有 {} 条恢复历史未能安全保存。",
+                        history_save.failed_count
+                    ));
+                }
+                if dictionary_update_failed_count > 0 {
+                    task_status.add_save_warning(&format!(
+                        "有 {dictionary_update_failed_count} 条候选的成功次数未能更新。"
+                    ));
+                }
+                task_status.recovered_password = result
+                    .root
+                    .password
+                    .clone()
+                    .or_else(|| result.recovered_passwords.first().cloned());
+                task_status.output_directory = path_for_display(&result.root.output_directory);
+                task_status.nested_archive_count = result.discovered_nested_archives;
+                task_status.extracted_nested_archive_count = result.extracted_nested_archives;
+                task_status.skipped_nested_archive_count = result.skipped_nested_archives;
+                task_status.scanned_file_count = result.scanned_files;
+                task_status.root_extraction_completed = result.root.success;
+                task_status.depth_limit_reached = result.depth_limit_reached;
+                task_status.count_limit_reached = result.count_limit_reached;
+                task_status.completed_archive_paths = result
+                    .completed_archive_paths
+                    .iter()
+                    .map(|path| path_for_display(path))
+                    .collect();
+                task_status.skipped_archive_paths = result
+                    .skipped_archive_paths
+                    .iter()
+                    .map(|path| path_for_display(path))
+                    .collect();
+                task_status.pending_archive_paths = result
+                    .pending_archive_paths
+                    .iter()
+                    .map(|path| path_for_display(path))
+                    .collect();
+                task_status.scan_interrupted = result.scan_interrupted;
+                task_status.current_archive_path = None;
+                task_status.recursive_depth = 0;
+                write_log(
+                    &logger_for_worker,
+                    if result.root.success || result.root.cancelled {
+                        LogLevel::Info
                     } else {
-                        RecoveryPhase::Exhausted
-                    };
-                    task_status.engine = result.root.engine.clone();
-                    task_status.message = result.root.message;
-                    if history_save.failed_count > 0 {
-                        task_status.message.push_str(&format!(
-                            " 注意：有 {} 条恢复历史未能安全保存。",
-                            history_save.failed_count
-                        ));
-                    }
-                    if dictionary_update_failed_count > 0 {
-                        task_status.message.push_str(&format!(
-                            " 注意：有 {dictionary_update_failed_count} 条候选的成功次数未能更新。"
-                        ));
-                    }
-                    task_status.recovered_password = result
-                        .root
-                        .password
-                        .clone()
-                        .or_else(|| result.recovered_passwords.first().cloned());
-                    task_status.output_directory = path_for_display(&result.root.output_directory);
-                    task_status.nested_archive_count = result.discovered_nested_archives;
-                    task_status.extracted_nested_archive_count = result.extracted_nested_archives;
-                    task_status.skipped_nested_archive_count = result.skipped_nested_archives;
-                    task_status.scanned_file_count = result.scanned_files;
-                    task_status.root_extraction_completed = result.root.success;
-                    task_status.depth_limit_reached = result.depth_limit_reached;
-                    task_status.count_limit_reached = result.count_limit_reached;
-                    task_status.completed_archive_paths = result
-                        .completed_archive_paths
-                        .iter()
-                        .map(|path| path_for_display(path))
-                        .collect();
-                    task_status.skipped_archive_paths = result
-                        .skipped_archive_paths
-                        .iter()
-                        .map(|path| path_for_display(path))
-                        .collect();
-                    task_status.pending_archive_paths = result
-                        .pending_archive_paths
-                        .iter()
-                        .map(|path| path_for_display(path))
-                        .collect();
-                    task_status.scan_interrupted = result.scan_interrupted;
-                    task_status.current_archive_path = None;
-                    task_status.recursive_depth = 0;
-                    append_current_recovery_event(&mut task_status);
-                    drop(task_status);
+                        LogLevel::Warn
+                    },
+                    "recovery",
+                    if result.root.cancelled {
+                        "recovery.cancelled"
+                    } else if result.budget_limit_reached {
+                        "recovery.budget_exceeded"
+                    } else if result.root.success {
+                        "recovery.completed"
+                    } else {
+                        "recovery.unsuccessful"
+                    },
+                    if result.root.cancelled {
+                        "恢复任务已取消，已保留完成部分。"
+                    } else if result.budget_limit_reached {
+                        "已达到累计磁盘预算，保留完成部分。"
+                    } else if result.root.success {
+                        "恢复任务已完成。"
+                    } else {
+                        "恢复任务已结束，但当前候选未找到可用密码。"
+                    },
+                    [
+                        ("task_id".into(), worker_task_id.clone()),
+                        (
+                            "engine".into(),
+                            result.root.engine.clone().unwrap_or_default(),
+                        ),
+                        (
+                            "nested_extracted".into(),
+                            result.extracted_nested_archives.to_string(),
+                        ),
+                        (
+                            "nested_skipped".into(),
+                            result.skipped_nested_archives.to_string(),
+                        ),
+                        ("history_saved".into(), history_save.saved_count.to_string()),
+                        (
+                            "history_save_failed".into(),
+                            history_save.failed_count.to_string(),
+                        ),
+                        (
+                            "dictionary_update_failed".into(),
+                            dictionary_update_failed_count.to_string(),
+                        ),
+                    ],
+                );
+                if history_save.failed_count > 0 {
                     write_log(
                         &logger_for_worker,
-                        if result.root.success || result.root.cancelled {
-                            LogLevel::Info
-                        } else {
-                            LogLevel::Warn
-                        },
-                        "recovery",
-                        if result.root.cancelled {
-                            "recovery.cancelled"
-                        } else if result.budget_limit_reached {
-                            "recovery.budget_exceeded"
-                        } else if result.root.success {
-                            "recovery.completed"
-                        } else {
-                            "recovery.unsuccessful"
-                        },
-                        if result.root.cancelled {
-                            "恢复任务已取消，已保留完成部分。"
-                        } else if result.budget_limit_reached {
-                            "已达到累计磁盘预算，保留完成部分。"
-                        } else if result.root.success {
-                            "恢复任务已完成。"
-                        } else {
-                            "恢复任务已结束，但当前候选未找到可用密码。"
-                        },
+                        LogLevel::Error,
+                        "history",
+                        "history.save_failed",
+                        "恢复成功，但部分历史记录未能安全保存。",
+                        [
+                            ("task_id".into(), worker_task_id.clone()),
+                            ("failed_count".into(), history_save.failed_count.to_string()),
+                        ],
+                    );
+                }
+                if dictionary_update_failed_count > 0 {
+                    write_log(
+                        &logger_for_worker,
+                        LogLevel::Warn,
+                        "dictionary",
+                        "dictionary.success_count_update_failed",
+                        "恢复成功，但部分候选的成功次数未能更新。",
                         [
                             ("task_id".into(), worker_task_id.clone()),
                             (
-                                "engine".into(),
-                                result.root.engine.clone().unwrap_or_default(),
-                            ),
-                            (
-                                "nested_extracted".into(),
-                                result.extracted_nested_archives.to_string(),
-                            ),
-                            (
-                                "nested_skipped".into(),
-                                result.skipped_nested_archives.to_string(),
-                            ),
-                            ("history_saved".into(), history_save.saved_count.to_string()),
-                            (
-                                "history_save_failed".into(),
-                                history_save.failed_count.to_string(),
-                            ),
-                            (
-                                "dictionary_update_failed".into(),
+                                "failed_count".into(),
                                 dictionary_update_failed_count.to_string(),
                             ),
                         ],
                     );
-                    if history_save.failed_count > 0 {
-                        write_log(
-                            &logger_for_worker,
-                            LogLevel::Error,
-                            "history",
-                            "history.save_failed",
-                            "恢复成功，但部分历史记录未能安全保存。",
-                            [
-                                ("task_id".into(), worker_task_id.clone()),
-                                ("failed_count".into(), history_save.failed_count.to_string()),
-                            ],
-                        );
-                    }
-                    if dictionary_update_failed_count > 0 {
-                        write_log(
-                            &logger_for_worker,
-                            LogLevel::Warn,
-                            "dictionary",
-                            "dictionary.success_count_update_failed",
-                            "恢复成功，但部分候选的成功次数未能更新。",
-                            [
-                                ("task_id".into(), worker_task_id.clone()),
-                                (
-                                    "failed_count".into(),
-                                    dictionary_update_failed_count.to_string(),
-                                ),
-                            ],
-                        );
-                    }
-                }
-                Err(RecoveryError::Cancelled) => {
-                    task_status.cancelled = true;
-                    task_status.phase = RecoveryPhase::Cancelled;
-                    task_status.message = "密码恢复任务已取消。".into();
-                    append_current_recovery_event(&mut task_status);
-                    drop(task_status);
-                    write_log(
-                        &logger_for_worker,
-                        LogLevel::Info,
-                        "recovery",
-                        "recovery.cancelled",
-                        "恢复任务已取消。",
-                        [("task_id".into(), worker_task_id.clone())],
-                    );
-                }
-                Err(error) => {
-                    task_status.failure_kind = Some(recovery_failure_kind(&error));
-                    task_status.failure_phase = Some(task_status.phase);
-                    task_status.phase = RecoveryPhase::Failed;
-                    task_status.message = error.to_string();
-                    append_current_recovery_event(&mut task_status);
-                    drop(task_status);
-                    write_log(
-                        &logger_for_worker,
-                        LogLevel::Error,
-                        "recovery",
-                        "recovery.failed",
-                        "恢复任务执行失败。",
-                        [("task_id".into(), worker_task_id.clone())],
-                    );
                 }
             }
+            Err(RecoveryError::Cancelled) => {
+                task_status.cancelled = true;
+                task_status.phase = RecoveryPhase::Cancelled;
+                task_status.message = "密码恢复任务已取消。".into();
+                write_log(
+                    &logger_for_worker,
+                    LogLevel::Info,
+                    "recovery",
+                    "recovery.cancelled",
+                    "恢复任务已取消。",
+                    [("task_id".into(), worker_task_id.clone())],
+                );
+            }
+            Err(error) => {
+                task_status.failure_kind = Some(recovery_failure_kind(&error));
+                task_status.failure_phase = Some(task_status.phase);
+                task_status.phase = RecoveryPhase::Failed;
+                task_status.message = error.to_string();
+                write_log(
+                    &logger_for_worker,
+                    LogLevel::Error,
+                    "recovery",
+                    "recovery.failed",
+                    "恢复任务执行失败。",
+                    [("task_id".into(), worker_task_id.clone())],
+                );
+            }
         }
-        if let Some(id) = queue_entry_id {
-            let result = persist_recovery_completion(&status_for_worker, |success, cancelled| {
-                queue_journal
-                    .lock()
-                    .map_err(|e| e.to_string())?
-                    .finish(id, success, cancelled)
-            });
+        completion_guard.finish(task_status, |success, cancelled| {
+            let Some(id) = queue_entry_id else {
+                return Ok(());
+            };
+            let result = queue_journal
+                .lock()
+                .map_err(|e| e.to_string())
+                .and_then(|mut journal| journal.finish(id, success, cancelled));
             if result.is_err() {
                 write_log(
                     &logger_for_worker,
@@ -827,8 +812,8 @@ async fn recovery_start_inner(
                     std::iter::empty(),
                 );
             }
-        }
-        completion_guard.mark_finalized();
+            result
+        });
     });
 
     start_reservation.release();
@@ -856,7 +841,7 @@ pub(crate) fn recovery_status(
         .lock()
         .map_err(|error| error.to_string())?
         .clone();
-    if status.running {
+    if status.running && status.phase != RecoveryPhase::SavingRecord {
         status.elapsed_ms = current_time_ms().saturating_sub(status.started_at_ms);
     }
     Ok(Some(status))

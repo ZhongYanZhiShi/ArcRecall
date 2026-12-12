@@ -128,6 +128,7 @@ type ExtractPageViewProps = {
   handleComputeModeChange: (mode: RecoveryComputeMode) => Promise<void>
   handleStart: () => Promise<void>
   handleCancel: () => Promise<void>
+  savingRecord: boolean
   cancelling: boolean
   handleCopyPassword: () => Promise<void>
   onOpenDirectory: (path: string) => void
@@ -184,6 +185,7 @@ export function ExtractPageView({
   handleComputeModeChange,
   handleStart,
   handleCancel,
+  savingRecord,
   cancelling,
   handleCopyPassword,
   onOpenOutput,
@@ -700,11 +702,15 @@ export function ExtractPageView({
                     <Button
                       variant="outline"
                       onClick={handleCancel}
-                      disabled={cancelling}
+                      disabled={cancelling || savingRecord}
                       aria-busy={cancelling}
                     >
                       <Square data-icon="inline-start" />
-                      {cancelling ? "正在停止…" : "取消"}
+                      {savingRecord
+                        ? "正在保存…"
+                        : cancelling
+                          ? "正在停止…"
+                          : "取消"}
                     </Button>
                   ) : (
                     <Button
@@ -765,11 +771,15 @@ export function ExtractPageView({
                     size="xs"
                     variant="outline"
                     onClick={handleCancel}
-                    disabled={cancelling}
+                    disabled={cancelling || savingRecord}
                     aria-busy={cancelling}
                   >
                     <Square data-icon="inline-start" />
-                    {cancelling ? "正在停止…" : "取消任务"}
+                    {savingRecord
+                      ? "正在保存…"
+                      : cancelling
+                        ? "正在停止…"
+                        : "取消任务"}
                   </Button>
                 ) : null}
               </AlertDescription>

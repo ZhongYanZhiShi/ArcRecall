@@ -111,6 +111,7 @@ pub enum RecoveryPhase {
     Internal,
     Extracting,
     Recursive,
+    SavingRecord,
     Completed,
     Exhausted,
     Cancelled,

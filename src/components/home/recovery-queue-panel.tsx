@@ -67,6 +67,8 @@ export function RecoveryQueuePanel({
   const currentTask = queue.items.find(
     (item) => item.id === queue.currentItemId
   )?.task
+  const canRetryStop =
+    currentTask?.running && currentTask.phase !== "savingRecord"
   return (
     <section
       aria-label="批次队列"
@@ -94,15 +96,13 @@ export function RecoveryQueuePanel({
               <Button
                 size="xs"
                 variant="outline"
-                disabled={
-                  queue.cancelling || (queue.stopping && !currentTask?.running)
-                }
+                disabled={queue.cancelling || (queue.stopping && !canRetryStop)}
                 aria-busy={queue.cancelling}
                 onClick={() => void recoveryQueue.stop()}
               >
                 {queue.cancelling
                   ? "正在停止"
-                  : queue.stopping && currentTask?.running
+                  : queue.stopping && canRetryStop
                     ? "再次请求停止"
                     : queue.stopping
                       ? "正在停止"
@@ -277,6 +277,11 @@ export function RecoveryQueuePanel({
                     : item.options.recursive
                       ? " · 递归扫描"
                       : " · 不递归"}
+                </p>
+              ) : null}
+              {item.task?.success && item.task.saveWarning ? (
+                <p className="mt-1 break-words text-warning-foreground">
+                  {item.task.saveWarning}
                 </p>
               ) : null}
               {item.error ? (

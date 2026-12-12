@@ -347,6 +347,46 @@ test("记忆读取和开关写入失败时保留原数据，重试执行相应�
   assert.equal(journal.getSnapshot().error, null)
 })
 
+test("保存记录时停止解压批次会保留成功结果和警告，后续项仍等待", async () => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const cancellations = []
+  const opened = []
+  const queue = createRecoveryQueue(
+    queueApi({
+      start: async () => ({
+        taskId: task.taskId,
+        phase: "savingRecord",
+        running: true,
+      }),
+      cancel: async (id) => {
+        cancellations.push(id)
+        return false
+      },
+      wait: async () => {
+        entered.resolve()
+        await release.promise
+      },
+      status: async () => ({ ...task, saveWarning: "任务记录保存失败" }),
+      openOutput: async (path) => {
+        opened.push(path)
+      },
+    })
+  )
+  queue.enqueue(["归档一.zip", "归档二.zip"])
+  const running = queue.start({ openWhenDone: true })
+  await entered.promise
+  await queue.stop()
+  release.resolve()
+  await running
+  assert.deepEqual(cancellations, [])
+  assert.deepEqual(opened, [])
+  const [first, second] = queue.getSnapshot().items
+  assert.equal(first.state, "success")
+  assert.equal(first.task.saveWarning, "任务记录保存失败")
+  assert.equal(second.state, "waiting")
+})
+
 test("关闭记忆期间的队列变化不会重新创建记录，启用期间的变化会补写", async () => {
   const queue = createRecoveryQueue(queueApi())
   const writes = []

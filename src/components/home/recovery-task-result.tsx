@@ -85,14 +85,17 @@ export function RecoveryTaskResult({
       task.extractedNestedArchiveCount > 0 ||
       task.skippedNestedArchiveCount > 0)
   const elapsedLabel = formatElapsed(task.elapsedMs)
-  const activePhaseLabel =
-    task.running && task.rootExtractionCompleted
-      ? "递归处理"
-      : task.success && incompleteScan
-        ? skippedDirectories.length > 0
-          ? `解压完成，仍有 ${skippedDirectories.length} 个目录待扫描`
-          : "解压完成，嵌套归档尚未全部处理"
-        : RECOVERY_PHASE_LABELS[task.phase]
+  const processingNested =
+    task.running &&
+    task.rootExtractionCompleted &&
+    task.phase !== "savingRecord"
+  const activePhaseLabel = processingNested
+    ? "递归处理"
+    : task.success && incompleteScan
+      ? skippedDirectories.length > 0
+        ? `解压完成，仍有 ${skippedDirectories.length} 个目录待扫描`
+        : "解压完成，嵌套归档尚未全部处理"
+      : RECOVERY_PHASE_LABELS[task.phase]
   const recoveryHint = taskRecoveryHint(task)
   const archiveContainerFailure = isArchiveContainerFailure(task)
 
@@ -182,13 +185,18 @@ export function RecoveryTaskResult({
               {task.message}
             </p>
           ) : null}
+          {task.success && task.saveWarning ? (
+            <p role="alert" className="mt-1 text-xs text-warning-foreground">
+              {task.saveWarning}
+            </p>
+          ) : null}
           {dictionaryRunning ? (
             <DictionaryRecoveryProgress
               key={`${task.taskId}:${task.phase}`}
               task={task}
             />
           ) : null}
-          {task.running && task.rootExtractionCompleted ? (
+          {processingNested ? (
             <p className="mt-1 text-xs text-success-foreground">
               主归档已完成，正在处理嵌套归档。
             </p>

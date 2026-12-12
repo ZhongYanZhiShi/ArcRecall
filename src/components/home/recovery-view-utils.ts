@@ -14,6 +14,7 @@ export const RECOVERY_PHASE_LABELS: Record<RecoveryPhase, string> = {
   internal: "7-Zip CPU",
   extracting: "解压",
   recursive: "递归处理",
+  savingRecord: "保存记录",
   completed: "完成",
   exhausted: "未找到密码",
   cancelled: "已取消",
@@ -61,6 +62,7 @@ export function recoveryComputeSummary(
     return "正在保存默认解密方式…"
   }
   if (task?.running) {
+    if (task.phase === "savingRecord") return "正在保存任务记录…"
     if (task.rootExtractionCompleted) {
       return `主归档已解压，正在递归检查：${task.engine || "7-Zip"}`
     }
@@ -111,7 +113,7 @@ export function resolveTaskProgress(task: RecoveryTaskStatus): number {
   if (task.completed) {
     return 100
   }
-  if (task.recursiveDepth > 0) {
+  if (task.recursiveDepth > 0 && task.phase !== "savingRecord") {
     if (
       task.phase === "internal" &&
       task.candidateCount > 0 &&
@@ -145,6 +147,7 @@ export function resolveTaskProgress(task: RecoveryTaskStatus): number {
     internal: 68,
     extracting: 92,
     recursive: 94,
+    savingRecord: 99,
     completed: 100,
     exhausted: 100,
     cancelled: 100,

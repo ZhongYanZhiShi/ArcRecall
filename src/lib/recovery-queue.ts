@@ -150,7 +150,10 @@ export function createRecoveryQueue(api: QueueApi) {
   const stop = async () => {
     if (!snapshot.running || snapshot.cancelling) return
     const cancellingTaskId = activeTaskId
-    if (!cancellingTaskId) {
+    const task = snapshot.items.find(
+      (item) => item.id === snapshot.currentItemId
+    )?.task
+    if (!cancellingTaskId || !task?.running || task.phase === "savingRecord") {
       publish({ stopping: true, pauseRequested: false })
       return
     }

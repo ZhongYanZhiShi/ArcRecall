@@ -49,6 +49,7 @@ export type RecoveryPhase =
   | "internal"
   | "extracting"
   | "recursive"
+  | "savingRecord"
   | "completed"
   | "exhausted"
   | "cancelled"
@@ -115,6 +116,7 @@ export type RecoveryTaskStatus = {
   archiveFormatLabel: string
   engine: string | null
   message: string
+  saveWarning?: string
   candidateCount: number
   attemptedCount: number
   startedAtMs: number

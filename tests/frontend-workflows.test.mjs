@@ -69,6 +69,55 @@ test("断点继续防止重复启动，失败保留列表且删除需明确确�
   harness.hide()
 })
 
+test("解压收尾显示保存进度，成功后直接展示记录写入警告", () => {
+  const utilities = sourceHarness({}).load(
+    "src/components/home/recovery-view-utils.ts"
+  )
+  const harness = sourceHarness({
+    "@/components/home/recovery-view-utils": utilities,
+  })
+  const { RecoveryTaskResult } = harness.load(
+    "src/components/home/recovery-task-result.tsx"
+  )
+  const task = {
+    phase: "savingRecord",
+    running: true,
+    success: false,
+    completed: false,
+    archivePath: "外层归档.zip",
+    recursiveDepth: 1,
+    rootExtractionCompleted: true,
+    outputDirectory: "输出目录",
+    elapsedMs: 2000,
+    events: [],
+  }
+  const saving = harness.render(RecoveryTaskResult, { task })
+  assert.equal(
+    find(saving, (node) => node.props?.["aria-label"] === "恢复进度").props
+      .value,
+    99
+  )
+  assert.ok(find(saving, (node) => node.props?.children === "保存记录"))
+  const saveWarning = "任务记录保存失败，请保留当前结果。"
+  const done = harness.render(RecoveryTaskResult, {
+    task: {
+      ...task,
+      phase: "completed",
+      running: false,
+      success: true,
+      completed: true,
+      saveWarning,
+    },
+  })
+  assert.ok(
+    find(
+      done,
+      (node) =>
+        node.props?.role === "alert" && node.props.children === saveWarning
+    )
+  )
+})
+
 test("后台设置等待实际保存，失败保留旧值且隐藏后停止轮询", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] })
   const pending = deferred()
