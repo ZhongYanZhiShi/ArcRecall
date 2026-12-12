@@ -85,6 +85,26 @@ pub enum CompressionVerification {
     Interrupted,
 }
 
+impl TaskRecord {
+    fn interrupt(&mut self) {
+        if self.state != "running" {
+            return;
+        }
+        if self.compression_verification == Some(CompressionVerification::Running) {
+            self.compression_verification = Some(CompressionVerification::Interrupted);
+        }
+        self.state = if self.operation == TaskOperation::Compression
+            && self.compression_succeeded
+            && self.compression_verification == Some(CompressionVerification::Interrupted)
+        {
+            "partial"
+        } else {
+            "interrupted"
+        }
+        .into();
+    }
+}
+
 impl TaskRecordStore {
     pub fn open(path: &Path) -> Result<Self, String> {
         let conn = Connection::open(path).map_err(|e| e.to_string())?;
@@ -104,7 +124,10 @@ impl TaskRecordStore {
         let row: Option<(String, String)> = self
             .0
             .query_row(
-                "SELECT record,state FROM task_records WHERE id=?1",
+                &format!(
+                    "SELECT record,effective_state FROM {} WHERE id=?1",
+                    query::RECORDS
+                ),
                 [id],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
@@ -150,7 +173,10 @@ impl TaskRecordStore {
         // cannot skip or duplicate rows if another connection writes records.
         let mut statement = self
             .0
-            .prepare("SELECT record,state FROM task_records ORDER BY started DESC,id DESC")
+            .prepare(&format!(
+                "SELECT record,effective_state FROM {} ORDER BY started DESC,id DESC",
+                query::RECORDS
+            ))
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([], |row| {
@@ -170,12 +196,7 @@ impl TaskRecordStore {
             .map_err(|e| e.to_string())?;
         for record in records {
             let mut record = record.clone();
-            if record.state == "running" {
-                record.state = "interrupted".into();
-                if record.compression_verification == Some(CompressionVerification::Running) {
-                    record.compression_verification = Some(CompressionVerification::Interrupted);
-                }
-            }
+            record.interrupt();
             let json = serde_json::to_string(&record).map_err(|e| e.to_string())?;
             tx.execute(
                 "INSERT INTO task_records VALUES (?1,?2,?3,?4,NULL)",
@@ -189,18 +210,22 @@ impl TaskRecordStore {
     pub fn interrupt_running(&self) -> Result<(), String> {
         let mut statement = self
             .0
-            .prepare("SELECT id, owner_session FROM task_records WHERE state='running'")
+            .prepare("SELECT id, owner_session, record FROM task_records WHERE state='running'")
             .map_err(|e| e.to_string())?;
         let rows = statement
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
             })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         drop(statement);
-        for (id, session) in rows {
-            let abandoned = match session {
+        for (id, session, json) in rows {
+            let abandoned = match &session {
                 None => true,
                 Some(path) => match std::fs::OpenOptions::new()
                     .read(true)
@@ -212,7 +237,16 @@ impl TaskRecordStore {
                 },
             };
             if abandoned {
-                self.0.execute("UPDATE task_records SET state='interrupted' WHERE id=?1 AND state='running'", [id]).map_err(|e| e.to_string())?;
+                let mut record = query::decode_record(&json, "running".into())?;
+                record.interrupt();
+                let updated = serde_json::to_string(&record).map_err(|e| e.to_string())?;
+                self.0
+                    .execute(
+                        "UPDATE task_records SET state=?1, record=?2
+                     WHERE id=?3 AND state='running' AND owner_session IS ?4 AND record=?5",
+                        params![record.state, updated, id, session, json],
+                    )
+                    .map_err(|e| e.to_string())?;
             }
         }
         Ok(())
@@ -308,7 +342,7 @@ mod tests {
         assert!(all.iter().all(|row| row.compression_verification
             == Some(CompressionVerification::Interrupted)
             && row.check_items[0].state == "interrupted"));
-        let mut query = store.0.prepare("EXPLAIN QUERY PLAN SELECT record,state FROM task_records ORDER BY started DESC,id DESC LIMIT 100").unwrap();
+        let mut query = store.0.prepare(&format!("EXPLAIN QUERY PLAN SELECT record,effective_state FROM {} ORDER BY started DESC,id DESC LIMIT 100", query::RECORDS)).unwrap();
         let plan: Vec<String> = query
             .query_map([], |row| row.get(3))
             .unwrap()
@@ -317,6 +351,89 @@ mod tests {
         assert!(
             plan.iter().all(|line| !line.contains("TEMP B-TREE")),
             "{plan:?}"
+        );
+    }
+
+    #[test]
+    fn verification_interruption_preserves_the_archive_and_filters_before_pagination() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = TaskRecordStore::open(&dir.path().join("records.db")).unwrap();
+        let task = TaskRecord {
+            task_id: "new".into(),
+            operation: TaskOperation::Compression,
+            state: "running".into(),
+            compression_succeeded: true,
+            compression_verification: Some(CompressionVerification::Running),
+            output_path: Some("输出归档.zip".into()),
+            ..Default::default()
+        };
+        let owner = std::fs::File::create(dir.path().join("owner.lock")).unwrap();
+        owner.lock().unwrap();
+        store.save_for_session(&task, dir.path()).unwrap();
+        store.interrupt_running().unwrap();
+        assert_eq!(store.find("new").unwrap().unwrap().state, "running");
+        drop(owner);
+        store.interrupt_running().unwrap();
+        let check = |row: &TaskRecord| {
+            assert_eq!(row.state, "partial");
+            assert_eq!(
+                row.compression_verification,
+                Some(CompressionVerification::Interrupted)
+            );
+            assert_eq!(row.output_path, task.output_path);
+        };
+        check(&store.find("new").unwrap().unwrap());
+        store.replace_all(std::slice::from_ref(&task)).unwrap();
+        check(&store.find("new").unwrap().unwrap());
+        let prior = TaskRecord {
+            task_id: "prior".into(),
+            started_at_ms: 2,
+            ..task.clone()
+        };
+        store.save(&prior).unwrap();
+        // Older startup cleanup updated just the state column, leaving JSON unchanged.
+        store
+            .0
+            .execute(
+                "UPDATE task_records SET state='interrupted' WHERE id='prior'",
+                [],
+            )
+            .unwrap();
+        store
+            .save(&TaskRecord {
+                task_id: "early".into(),
+                state: "interrupted".into(),
+                compression_succeeded: false,
+                compression_verification: None,
+                started_at_ms: 3,
+                ..task.clone()
+            })
+            .unwrap();
+        let mut query = TaskRecordQuery {
+            state: Some("partial".into()),
+            ..Default::default()
+        };
+        let page = store.search(&query, 0, 1).unwrap();
+        assert_eq!(page[0].task_id, "prior");
+        check(&page[0]);
+        assert_eq!(store.search(&query, 1, 1).unwrap()[0].task_id, "new");
+        check(&store.find("prior").unwrap().unwrap());
+        check(&store.all().unwrap()[1]);
+        query.state = Some("interrupted".into());
+        let interrupted = store.search(&query, 0, 100).unwrap();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].task_id, "early");
+        let raw: (String, String) = store
+            .0
+            .query_row(
+                "SELECT state,record FROM task_records WHERE id='prior'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            raw,
+            ("interrupted".into(), serde_json::to_string(&prior).unwrap())
         );
     }
 

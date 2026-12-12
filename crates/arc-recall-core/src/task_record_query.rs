@@ -1,12 +1,25 @@
 use super::*;
 
+// Older startup cleanup only changed the SQL state, leaving verification running in JSON.
+// Filter on the projected value before pagination, including for exports.
+pub(super) const RECORDS: &str = "(SELECT id, started, record,
+    CASE WHEN state='interrupted'
+        AND json_extract(record,'$.operation')='compression'
+        AND json_extract(record,'$.compressionSucceeded')=1
+        AND json_extract(record,'$.compressionVerification') IN ('running','interrupted')
+        THEN 'partial' ELSE state END AS effective_state
+    FROM task_records)";
+
 pub(super) fn decode_record(json: &str, state: String) -> Result<TaskRecord, String> {
     let mut record: TaskRecord = serde_json::from_str(json).map_err(|e| e.to_string())?;
     record.state = state;
+    if (record.state == "interrupted"
+        || (record.state == "partial" && record.operation == TaskOperation::Compression))
+        && record.compression_verification == Some(CompressionVerification::Running)
+    {
+        record.compression_verification = Some(CompressionVerification::Interrupted);
+    }
     if record.state == "interrupted" {
-        if record.compression_verification == Some(CompressionVerification::Running) {
-            record.compression_verification = Some(CompressionVerification::Interrupted);
-        }
         for item in &mut record.check_items {
             if matches!(item.state.as_str(), "waiting" | "checking") {
                 item.state = "interrupted".into();
@@ -62,16 +75,16 @@ impl TaskRecordStore {
                 .unwrap()
                 .to_string()
         });
-        let mut stmt = self.0.prepare("SELECT record, state FROM task_records WHERE
+        let mut stmt = self.0.prepare(&format!("SELECT record, effective_state FROM {RECORDS} WHERE
             (?1 IS NULL OR COALESCE(json_extract(record,'$.operation'),'recovery')=?1)
-            AND (?2 IS NULL OR state=?2) AND (?3=0 OR state NOT IN ('success','running'))
+            AND (?2 IS NULL OR effective_state=?2) AND (?3=0 OR effective_state NOT IN ('success','running'))
             AND (?4 IS NULL OR started>=?4) AND (?5 IS NULL OR started<?5)
             AND (?6='' OR instr(lower(json_extract(record,'$.archivePath')),lower(?6))>0
                 OR instr(lower(json_extract(record,'$.outputDirectory')),lower(?6))>0
                 OR instr(lower(json_extract(record,'$.outputPath')),lower(?6))>0
                 OR EXISTS(SELECT 1 FROM json_each(record,'$.sourcePaths') WHERE instr(lower(value),lower(?6))>0)
                 OR EXISTS(SELECT 1 FROM json_each(record,'$.checkItems') WHERE instr(lower(json_extract(value,'$.path')),lower(?6))>0))
-            ORDER BY started DESC, id DESC LIMIT ?7 OFFSET ?8").map_err(|e| e.to_string())?;
+            ORDER BY started DESC, id DESC LIMIT ?7 OFFSET ?8")).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(
                 params![
