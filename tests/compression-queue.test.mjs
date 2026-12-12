@@ -157,8 +157,12 @@ test("当前项完成后暂停保留等待项，停止在启动响应前仍取�
     ["success", "waiting"]
   )
   const pending = deferred()
+  const entered = deferred()
   const stopped = createCompressionQueue({
-    start: () => pending.promise,
+    start: () => {
+      entered.resolve()
+      return pending.promise
+    },
     status: async (id) => ({
       ...finished(id),
       success: false,
@@ -171,8 +175,9 @@ test("当前项完成后暂停保留等待项，停止在启动响应前仍取�
   })
   stopped.add([request("资料"), request("照片")], false)
   const stopping = stopped.run()
+  await entered.promise
   await stopped.stop()
-  pending.resolve(finished("cancel-me"))
+  pending.resolve({ taskId: "cancel-me", running: true })
   await stopping
   assert.deepEqual(cancellations, ["cancel-me"])
   assert.deepEqual(
@@ -180,6 +185,65 @@ test("当前项完成后暂停保留等待项，停止在启动响应前仍取�
     ["cancelled", "waiting"]
   )
 })
+
+for (const scenario of [
+  "启动前停止",
+  "启动前写入失败",
+  "等待标识时停止后写入失败",
+  "保存标识时停止",
+]) {
+  test(`压缩队列${scenario}，保留等待项并按启动状态处理取消`, async () => {
+    const beforeStart = scenario.startsWith("启动前")
+    const entered = deferred()
+    const gate = deferred()
+    const starts = []
+    const cancellations = []
+    let writes = 0
+    const queue = createCompressionQueue({
+      checkpoint: async () => {
+        if (++writes === (beforeStart ? 1 : 2)) {
+          entered.resolve()
+          await gate.promise
+          if (scenario.endsWith("失败")) throw new Error("保存失败")
+        }
+      },
+      start: async (req) => {
+        starts.push(req.baseName)
+        if (scenario.startsWith("等待")) {
+          entered.resolve()
+          await gate.promise
+        }
+        return { taskId: "native", running: true }
+      },
+      status: async () => ({
+        ...finished("native"),
+        success: false,
+        cancelled: true,
+      }),
+      cancel: async (id) => {
+        cancellations.push(id)
+        return true
+      },
+      wait: async () => {},
+    })
+    queue.add([request("文档"), request("照片")], false)
+    const run = queue.run()
+    await entered.promise
+    if (scenario.includes("停止")) await queue.stop()
+    gate.resolve()
+    await run
+    if (scenario.startsWith("等待")) {
+      assert.deepEqual(cancellations, ["native"])
+      await queue.stop()
+    }
+    assert.deepEqual(starts, beforeStart ? [] : ["文档"])
+    assert.deepEqual(cancellations, beforeStart ? [] : ["native"])
+    const [first, second] = queue.getSnapshot().items
+    assert.equal(second.state, "waiting")
+    if (beforeStart) assert.equal(first.state, "waiting")
+    else assert.equal(first.taskId, "native")
+  })
+}
 
 test("状态读取失败暂停并保留任务 ID，继续不会重复启动", async () => {
   let starts = 0
@@ -203,6 +267,37 @@ test("状态读取失败暂停并保留任务 ID，继续不会重复启动", as
   await queue.run()
   assert.equal(starts, 1)
   assert.equal(queue.getSnapshot().items[0].state, "success")
+})
+
+test("停止请求失败后可手动重试，重复点击仅取消同一任务一次，结束时保留真实结果", async () => {
+  const entered = deferred()
+  const release = deferred()
+  const attempts = []
+  const queue = createCompressionQueue({
+    start: async () => ({ taskId: "active", running: true }),
+    status: async (id) => {
+      entered.resolve()
+      await release.promise
+      return finished(id)
+    },
+    cancel: async (id) => {
+      attempts.push(id)
+      if (attempts.length === 1) throw Error("连接失败")
+      return false
+    },
+    wait: async () => {},
+  })
+  queue.add([request("文档")], false)
+  const running = queue.run()
+  await entered.promise
+  await queue.stop()
+  assert.match(queue.getSnapshot().error, /连接失败/)
+  await Promise.all([queue.stop(), queue.stop()])
+  release.resolve()
+  assert.equal(await running, false)
+  assert.deepEqual(attempts, ["active", "active"])
+  assert.equal(queue.getSnapshot().items[0].state, "success")
+  assert.equal(queue.getSnapshot().error, null)
 })
 
 test("队列容量和无效批次不会部分加入，完成项可清理后重新导入", async () => {

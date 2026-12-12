@@ -432,8 +432,8 @@ export function CompressPage({
         try {
           compressionQueue.add(plan.requests, plan.passwordRequired)
           if (queueOnly) return
-          await compressionQueue.run(plan.credentials)
-          if (openWhenDone) await openCompletedCompressionBatch()
+          const completed = await compressionQueue.run(plan.credentials)
+          if (completed && openWhenDone) await openCompletedCompressionBatch()
         } catch (reason) {
           setError(toErrorMessage(reason))
         }
@@ -524,7 +524,13 @@ export function CompressPage({
     null
   )
   const handleCancel = React.useCallback(async () => {
-    if (compressionQueue.getSnapshot().running) {
+    const batch = compressionQueue.getSnapshot()
+    if (
+      batch.running ||
+      batch.items.some(
+        (item) => item.state === "running" && item.taskId === task?.taskId
+      )
+    ) {
       await compressionQueue.stop().catch(notifyCompressionError)
       return
     }
@@ -594,12 +600,13 @@ export function CompressPage({
                     .items.some((item) => item.state === "running"))
               )
                 throw new Error("已有压缩任务正在运行。")
-              await compressionQueue.run({
+              const completed = await compressionQueue.run({
                 password: password || undefined,
                 usePermanentPassword:
                   hasPermanentPassword && usePermanentPassword,
               })
-              if (openWhenDone) await openCompletedCompressionBatch()
+              if (completed && openWhenDone)
+                await openCompletedCompressionBatch()
             }}
           />
           <CompressionPresets
@@ -659,7 +666,10 @@ export function CompressPage({
           ? handleCancel
           : undefined
       }
-      cancelling={Boolean(task?.running && cancellingTaskId === task.taskId)}
+      cancelling={
+        compressionBatch.cancelling ||
+        Boolean(task?.running && cancellingTaskId === task.taskId)
+      }
       handleSavePermanentPassword={handleSavePermanentPassword}
       handleDeletePermanentPassword={handleDeletePermanentPassword}
       onOpenTaskOutput={handleOpenTaskOutput}

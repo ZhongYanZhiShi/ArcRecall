@@ -20,6 +20,8 @@ export type CompressionQueueItem = {
 type Snapshot = {
   items: CompressionQueueItem[]
   running: boolean
+  stopping: boolean
+  cancelling: boolean
   pauseAfterCurrent: boolean
   error: string | null
 }
@@ -38,12 +40,14 @@ export function createCompressionQueue(deps: Dependencies) {
   let snapshot: Snapshot = {
     items: [],
     running: false,
+    stopping: false,
+    cancelling: false,
     pauseAfterCurrent: false,
     error: null,
   }
   const listeners = new Set<() => void>()
   let sequence = 0
-  let stopRequested = false
+  let cancellation: { id: string; pending: Promise<void> } | undefined
   const publish = (patch: Partial<Snapshot>) => {
     snapshot = { ...snapshot, ...patch }
     for (const listener of listeners) listener()
@@ -54,6 +58,27 @@ export function createCompressionQueue(deps: Dependencies) {
         item.id === id ? { ...item, ...patch } : item
       ),
     })
+  function cancelCurrent(id: string) {
+    if (cancellation?.id === id) return cancellation.pending
+    // Keep acceptance tied to the native ID even if a failed checkpoint pauses polling.
+    const pending = Promise.resolve().then(async () => {
+      try {
+        // A false reply means the task ended or is saving. Poll for the real result.
+        await deps.cancel(id)
+      } catch (error) {
+        if (cancellation?.id !== id) return
+        cancellation = undefined
+        publish({
+          cancelling: false,
+          error: `停止请求失败，可再次请求停止：${String(error)}`,
+        })
+      }
+    })
+    cancellation = { id, pending }
+    publish({ cancelling: true, error: null })
+    return pending
+  }
+
   const queue = {
     getSnapshot: () => snapshot,
     subscribe(listener: () => void) {
@@ -162,13 +187,14 @@ export function createCompressionQueue(deps: Dependencies) {
       })
     },
     pauseAfterCurrent(value: boolean) {
-      publish({ pauseAfterCurrent: value })
+      if (!snapshot.stopping) publish({ pauseAfterCurrent: value })
     },
     async stop() {
-      stopRequested = true
-      publish({ pauseAfterCurrent: true })
       const active = snapshot.items.find((item) => item.state === "running")
-      if (active?.taskId) await deps.cancel(active.taskId)
+      if (!snapshot.running && !active) return
+      publish({ stopping: true, pauseAfterCurrent: false })
+      if (active?.taskId && active.result?.phase !== "savingRecord")
+        await cancelCurrent(active.taskId)
     },
     async run(credentials: Credentials = {}) {
       if (snapshot.running) return
@@ -184,10 +210,14 @@ export function createCompressionQueue(deps: Dependencies) {
         !credentials.usePermanentPassword
       )
         throw new Error("队列包含加密任务，请先重新输入密码或选择永久密码。")
-      stopRequested = false
-      publish({ running: true, pauseAfterCurrent: false, error: null })
+      publish({
+        running: true,
+        stopping: false,
+        pauseAfterCurrent: false,
+        error: null,
+      })
       try {
-        while (!stopRequested && !snapshot.pauseAfterCurrent) {
+        while (!snapshot.stopping && !snapshot.pauseAfterCurrent) {
           const item =
             snapshot.items.find((item) => item.state === "running") ??
             snapshot.items.find((item) => item.state === "waiting")
@@ -195,29 +225,51 @@ export function createCompressionQueue(deps: Dependencies) {
           let taskId = item.taskId
           if (!taskId) {
             patchItem(item.id, { state: "running", error: undefined })
-            await deps.checkpoint?.()
+            try {
+              await deps.checkpoint?.()
+            } catch (error) {
+              patchItem(item.id, { state: "waiting" })
+              throw error
+            }
+            if (snapshot.stopping) {
+              patchItem(item.id, { state: "waiting" })
+              await deps.checkpoint?.()
+              break
+            }
             try {
               const task = await deps.start({
                 ...item.request,
                 ...(item.passwordRequired ? credentials : {}),
               })
               taskId = task.taskId
-              patchItem(item.id, { taskId })
+              patchItem(item.id, { taskId, result: task })
+              if (
+                snapshot.stopping &&
+                task.running &&
+                task.phase !== "savingRecord"
+              )
+                void cancelCurrent(taskId)
             } catch (error) {
               patchItem(item.id, {
-                state: stopRequested ? "cancelled" : "failed",
+                state: snapshot.stopping ? "cancelled" : "failed",
                 error: String(error),
               })
               continue
             }
             await deps.checkpoint?.()
-            if (stopRequested) await deps.cancel(taskId)
           }
           // A polling failure preserves the native task ID. Resuming observes
           // that same task rather than starting duplicate compression work.
           while (true) {
             const result = await deps.status(taskId)
+            if (result && result.taskId !== taskId) {
+              throw new Error(
+                "收到其他压缩任务的状态，队列已暂停，请继续查询当前任务。"
+              )
+            }
             if (!result) {
+              cancellation = undefined
+              publish({ cancelling: false })
               patchItem(item.id, {
                 state: "failed",
                 error:
@@ -227,9 +279,11 @@ export function createCompressionQueue(deps: Dependencies) {
                 "无法找到当前压缩任务，队列已暂停，请检查任务记录。"
               )
             }
-            patchItem(item.id, { result })
             if (!result.running) {
+              cancellation = undefined
+              publish({ cancelling: false })
               patchItem(item.id, {
+                result,
                 state: result.success
                   ? "success"
                   : result.cancelled
@@ -239,14 +293,16 @@ export function createCompressionQueue(deps: Dependencies) {
               })
               break
             }
+            patchItem(item.id, { result })
             await deps.wait()
           }
         }
+        return !snapshot.stopping && !snapshot.pauseAfterCurrent
       } catch (error) {
-        publish({ error: String(error), pauseAfterCurrent: true })
+        publish({ error: String(error), pauseAfterCurrent: !snapshot.stopping })
       } finally {
         credentials = {}
-        publish({ running: false })
+        publish({ running: false, stopping: false })
       }
     },
   }

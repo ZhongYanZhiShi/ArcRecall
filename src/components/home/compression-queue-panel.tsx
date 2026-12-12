@@ -137,7 +137,7 @@ export function CompressionQueuePanel({
               </Button>
               <Button
                 variant="outline"
-                disabled={!snapshot.running}
+                disabled={!snapshot.running || snapshot.stopping}
                 onClick={() =>
                   compressionQueue.pauseAfterCurrent(
                     !snapshot.pauseAfterCurrent
@@ -151,12 +151,16 @@ export function CompressionQueuePanel({
               <Button
                 variant="outline"
                 disabled={
-                  !snapshot.running &&
-                  !snapshot.items.some((item) => item.state === "running")
+                  snapshot.cancelling ||
+                  (snapshot.stopping && !snapshot.error) ||
+                  (!snapshot.running &&
+                    !snapshot.items.some((item) => item.state === "running"))
                 }
                 onClick={() => invoke(() => compressionQueue.stop())}
               >
-                停止压缩队列
+                {snapshot.cancelling || (snapshot.stopping && !snapshot.error)
+                  ? "正在停止…"
+                  : "停止压缩队列"}
               </Button>
               <Button
                 variant="outline"
