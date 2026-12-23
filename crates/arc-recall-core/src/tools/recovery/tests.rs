@@ -628,6 +628,28 @@ fn nested_output_transaction_removes_uncommitted_staging() {
 }
 
 #[test]
+fn nested_output_transaction_preserves_staging_when_commit_cannot_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let destination = dir.path().join("nested-output");
+    let staging = {
+        let mut transaction = NestedOutputTransaction::new(destination.clone());
+        let staging = transaction.staging_directory().to_path_buf();
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("extracted.bin"), b"complete-payload").unwrap();
+        // Destination appears before publication; commit must fail without
+        // deleting the already-extracted staging files.
+        fs::create_dir_all(&destination).unwrap();
+        assert!(transaction.commit().is_err());
+        staging
+    };
+
+    assert_eq!(
+        fs::read(staging.join("extracted.bin")).unwrap(),
+        b"complete-payload"
+    );
+}
+
+#[test]
 fn user_facing_paths_hide_windows_verbatim_prefixes() {
     assert_eq!(
         path_for_display(Path::new(r"\\?\F:\Download\archive.7z")),

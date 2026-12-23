@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::super::runner::CancellationToken;
 use super::cleanup::{CleanupSummary, EmptyDirectoryCleanup, is_plain_directory};
-use super::flatten::{FlattenSummary, flatten_output};
+use super::flatten::{FlattenSummary, flatten_output, rename_directory_with_retry};
 use super::{
     RecoveryDictionary, RecoveryError, RecoveryJob, RecoveryOperation, RecoveryPhase,
     RecoveryToolPaths, RecoveryUpdate, RecursiveRecoveryOptions, RecursiveRecoveryResult,
@@ -26,6 +26,7 @@ pub(super) struct NestedOutputTransaction {
     destination: PathBuf,
     staging: PathBuf,
     committed: bool,
+    preserve_on_drop: bool,
 }
 
 impl NestedOutputTransaction {
@@ -35,6 +36,7 @@ impl NestedOutputTransaction {
             destination,
             staging,
             committed: false,
+            preserve_on_drop: false,
         }
     }
 
@@ -49,12 +51,21 @@ impl NestedOutputTransaction {
             ));
         }
         if self.destination.exists() {
+            self.preserve_on_drop = true;
             return Err(RecoveryError::Message(format!(
                 "嵌套归档输出位置已被占用：{}",
                 path_for_display(&self.destination)
             )));
         }
-        fs::rename(&self.staging, &self.destination)?;
+        if let Err(error) = rename_directory_with_retry(&self.staging, &self.destination) {
+            if self.staging.is_dir() {
+                // Keep a fully extracted directory intact instead of running a
+                // partial remove_dir_all that deletes unlocked files while
+                // failing on a locked binary or DLL.
+                self.preserve_on_drop = true;
+            }
+            return Err(error.into());
+        }
         self.committed = true;
         Ok(())
     }
@@ -62,8 +73,18 @@ impl NestedOutputTransaction {
 
 impl Drop for NestedOutputTransaction {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = fs::remove_dir_all(&self.staging);
+        if !self.committed && !self.preserve_on_drop {
+            for delay_ms in [0u64, 50, 150, 300] {
+                if delay_ms > 0 {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+                match fs::remove_dir_all(&self.staging) {
+                    Ok(()) => break,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(_) if cfg!(windows) => continue,
+                    Err(_) => break,
+                }
+            }
         }
     }
 }
@@ -564,27 +585,31 @@ fn run_recursive_recovery(
             match nested_result {
                 Ok(result) if result.success => {
                     if let Err(error) = output_transaction.commit() {
-                        archive_issues.insert(
-                            nested.archive_path.clone(),
-                            format!("输出发布失败：{error}"),
-                        );
+                        let preserved = output_transaction.staging_directory().is_dir();
+                        let staging_display =
+                            path_for_display(output_transaction.staging_directory());
+                        let issue = if preserved {
+                            format!("输出发布失败（已保留完整临时目录 {staging_display}）：{error}")
+                        } else {
+                            format!("输出发布失败：{error}")
+                        };
+                        archive_issues.insert(nested.archive_path.clone(), issue);
                         pending_archive_paths.retain(|path| path != &nested.archive_path);
                         skipped_archive_paths.push(nested.archive_path.clone());
-                        archive_issues
-                            .entry(nested.archive_path.clone())
-                            .or_insert_with(|| {
-                                "已跳过：格式、扫描限制或源文件状态不允许继续。".into()
-                            });
                         state.skipped_nested_archives =
                             state.skipped_nested_archives.saturating_add(1);
-                        report(state.update(
+                        let update_message = if preserved {
                             format!(
-                                "嵌套压缩包 {} 的临时输出无法发布，已自动清理：{error}",
+                                "嵌套压缩包 {} 已解压，但目标目录发布失败，完整临时目录已保留在 {staging_display}：{error}",
                                 archive_display_name(&nested.archive_path)
-                            ),
-                            nested.depth,
-                            &nested.archive_path,
-                        ));
+                            )
+                        } else {
+                            format!(
+                                "嵌套压缩包 {} 的临时输出无法发布：{error}",
+                                archive_display_name(&nested.archive_path)
+                            )
+                        };
+                        report(state.update(update_message, nested.depth, &nested.archive_path));
                         continue;
                     }
                     if let Some(cleanup) = nested_cleanup {

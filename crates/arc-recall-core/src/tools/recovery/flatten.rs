@@ -1,9 +1,14 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::super::runner::CancellationToken;
 use super::cleanup::{directory_has_named_streams, is_directory_link, is_plain_directory};
+
+const TRANSIENT_RENAME_BACKOFF_MS: [u64; 12] = [
+    50, 100, 150, 250, 400, 600, 800, 1000, 1000, 1000, 1000, 1000,
+];
 
 #[derive(Default)]
 pub(super) struct FlattenSummary {
@@ -39,7 +44,7 @@ pub(super) fn flatten_output(
     archive: &Path,
     cancellation: &CancellationToken,
 ) -> FlattenSummary {
-    flatten_with(root, archive, cancellation, rename_without_replace)
+    flatten_with(root, archive, cancellation, rename_directory_with_retry)
 }
 
 fn flatten_with(
@@ -205,6 +210,47 @@ fn contains_protected_entries(root: &Path, cancellation: &CancellationToken) -> 
         }
     }
     Ok(false)
+}
+
+/// Retry transient Windows directory-rename locks (`ERROR_ACCESS_DENIED`,
+/// `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`) caused by antivirus
+/// scanners or shell indexers inspecting freshly extracted binaries/DLLs.
+pub(super) fn rename_directory_with_retry(source: &Path, destination: &Path) -> io::Result<()> {
+    rename_with_retry(
+        source,
+        destination,
+        &TRANSIENT_RENAME_BACKOFF_MS,
+        rename_without_replace,
+        std::thread::sleep,
+    )
+}
+
+fn is_transient_windows_rename_error(error: &io::Error) -> bool {
+    cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn rename_with_retry(
+    source: &Path,
+    destination: &Path,
+    backoff_ms: &[u64],
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match rename(source, destination) {
+            Ok(()) => return Ok(()),
+            Err(error)
+                if is_transient_windows_rename_error(&error)
+                    && !destination.exists()
+                    && attempt < backoff_ms.len() =>
+            {
+                sleep(Duration::from_millis(backoff_ms[attempt]));
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -653,5 +699,62 @@ mod tests {
             b"outside"
         );
         fs::remove_dir(link).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_retries_transient_windows_locks_and_stops_on_destination_collision() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("staging");
+        let destination = directory.path().join("published");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("payload.bin"), b"intact").unwrap();
+
+        let mut attempts = 0usize;
+        let mut sleeps = Vec::new();
+        rename_with_retry(
+            &source,
+            &destination,
+            &[10, 20, 30],
+            |from, to| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::from_raw_os_error(5)),
+                    2 => Err(io::Error::from_raw_os_error(32)),
+                    _ => rename_without_replace(from, to),
+                }
+            },
+            |delay| sleeps.push(delay),
+        )
+        .unwrap();
+        assert_eq!(attempts, 3);
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+        assert_eq!(
+            fs::read(destination.join("payload.bin")).unwrap(),
+            b"intact"
+        );
+
+        // Never retry when destination already exists.
+        let source2 = directory.path().join("staging-2");
+        fs::create_dir(&source2).unwrap();
+        let mut collision_attempts = 0usize;
+        let mut collision_sleeps = 0usize;
+        let err = rename_with_retry(
+            &source2,
+            &destination,
+            &[10, 20],
+            |_, _| {
+                collision_attempts += 1;
+                Err(io::Error::from_raw_os_error(5))
+            },
+            |_| collision_sleeps += 1,
+        )
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(5));
+        assert_eq!(collision_attempts, 1);
+        assert_eq!(collision_sleeps, 0);
     }
 }

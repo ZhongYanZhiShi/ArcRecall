@@ -43,7 +43,7 @@ pub fn create_repaired_archive_copy(
                 continue;
             }
             // Windows rename does not replace existing directories.
-            match fs::rename(staging.path(), &destination) {
+            match super::flatten::rename_directory_with_retry(staging.path(), &destination) {
                 Ok(()) => {
                     let _ = staging.keep();
                     return Ok(destination);
