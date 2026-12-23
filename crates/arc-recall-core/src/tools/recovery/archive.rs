@@ -12,6 +12,11 @@ use super::{ArchiveAnalysis, ArchiveFormat, RecoveryError, ensure_not_cancelled}
 mod rar_volumes;
 mod zip_volumes;
 
+pub(super) use zip_volumes::{
+    SingleZipInspection, ZipCryptoEntrySample, extract_zipcrypto_samples, inspect_single_zip,
+    stage_compact_zip,
+};
+
 pub(super) const SEVEN_ZIP_SIGNATURE: &[u8] = b"\x37\x7a\xbc\xaf\x27\x1c";
 const RAR3_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x00";
 pub(super) const RAR5_SIGNATURE: &[u8] = b"Rar!\x1a\x07\x01\x00";
@@ -751,10 +756,14 @@ fn materialize_volume_with_budget(
 }
 
 pub fn detect_archive_format(path: &Path) -> Result<ArchiveFormat, RecoveryError> {
-    detect_archive_format_with_limit(path, |_| SIGNATURE_SCAN_LIMIT)
+    detect_format(path, false)
 }
 
 pub(super) fn detect_nested_archive_format(path: &Path) -> Result<ArchiveFormat, RecoveryError> {
+    detect_format(path, true)
+}
+
+fn detect_format(path: &Path, nested: bool) -> Result<ArchiveFormat, RecoveryError> {
     if !path.is_file() {
         return Err(RecoveryError::NotFound(path_for_display(path)));
     }
@@ -771,9 +780,10 @@ pub(super) fn detect_nested_archive_format(path: &Path) -> Result<ArchiveFormat,
         return Ok(format);
     }
 
+    let carrier = !prefix.starts_with(b"MZ") && looks_like_embedded_archive_carrier(prefix);
     let scan_start = if prefix.starts_with(b"MZ") {
         pe_overlay_offset(&mut file, metadata.len()).ok_or(RecoveryError::UnsupportedFormat)?
-    } else if looks_like_embedded_archive_carrier(prefix) {
+    } else if !nested || carrier {
         0
     } else {
         return Err(RecoveryError::UnsupportedFormat);
@@ -788,39 +798,19 @@ pub(super) fn detect_nested_archive_format(path: &Path) -> Result<ArchiveFormat,
         .saturating_sub(scan_start)
         .min(SIGNATURE_SCAN_LIMIT) as usize;
     let mut buffer = Vec::with_capacity(scan_length);
-    file.take(scan_length as u64).read_to_end(&mut buffer)?;
-    detect_format_in_buffer(&buffer, false).ok_or(RecoveryError::UnsupportedFormat)
-}
-
-fn detect_archive_format_with_limit(
-    path: &Path,
-    scan_limit: impl FnOnce(&[u8]) -> u64,
-) -> Result<ArchiveFormat, RecoveryError> {
-    if !path.is_file() {
-        return Err(RecoveryError::NotFound(path_for_display(path)));
-    }
-    let mut file = fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    let mut prefix = [0u8; HEADER_PROBE_LIMIT];
-    let prefix_length = file.read(&mut prefix)?;
-    let prefix = &prefix[..prefix_length];
-    let scan_limit = scan_limit(prefix);
-    if prefix.starts_with(b"MZ") {
-        // Initial analysis and recursive recovery must use the same PE overlay boundary.
-        return detect_nested_archive_format(path);
-    }
-    if prefix.starts_with(LZ4_FRAME_SIGNATURE) {
-        return detect_lz4_inner_format(path, file);
-    }
-    if let Some(format) = detect_format_in_buffer(prefix, true) {
+    (&mut file)
+        .take(scan_length as u64)
+        .read_to_end(&mut buffer)?;
+    if let Some(format) = (0..buffer.len()).find_map(|i| detect_format_at_offset(&buffer[i..])) {
         return Ok(format);
     }
-    let scan_limit = metadata.len().min(scan_limit) as usize;
-    let mut buffer = Vec::with_capacity(scan_limit);
-    buffer.extend_from_slice(prefix);
-    file.take(scan_limit.saturating_sub(prefix_length) as u64)
-        .read_to_end(&mut buffer)?;
-    detect_format_in_buffer(&buffer, false).ok_or(RecoveryError::UnsupportedFormat)
+    if carrier
+        && metadata.len() > SIGNATURE_SCAN_LIMIT
+        && zip_volumes::has_appended_zip(&mut file, metadata.len())?
+    {
+        return Ok(ArchiveFormat::Zip);
+    }
+    Err(RecoveryError::UnsupportedFormat)
 }
 
 fn detect_lz4_inner_format(
@@ -878,13 +868,6 @@ fn pe_overlay_offset(file: &mut fs::File, file_size: u64) -> Option<u64> {
         overlay_offset = overlay_offset.max(raw_offset.checked_add(raw_size)?);
     }
     Some(overlay_offset.min(file_size))
-}
-
-fn detect_format_in_buffer(buffer: &[u8], require_start: bool) -> Option<ArchiveFormat> {
-    if require_start {
-        return detect_header_format(buffer);
-    }
-    (0..buffer.len()).find_map(|index| detect_format_at_offset(&buffer[index..]))
 }
 
 // Stream wrappers and TAR must start at the file boundary. Scanning arbitrary

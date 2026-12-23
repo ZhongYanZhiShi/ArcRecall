@@ -27,11 +27,12 @@ mod recursive;
 mod repair;
 pub use repair::create_repaired_archive_copy;
 mod seven_zip;
+mod zipcrypto;
 
 #[cfg(test)]
 use archive::{
-    MAX_LZ4_DECODED_BYTES, RAR5_SIGNATURE, SEVEN_ZIP_SIGNATURE, ZIP_SIGNATURES,
-    lz4_decoded_byte_limit, materialize_volume_with,
+    MAX_LZ4_DECODED_BYTES, RAR5_SIGNATURE, SEVEN_ZIP_SIGNATURE, ZIP_SIGNATURES, inspect_single_zip,
+    lz4_decoded_byte_limit, materialize_volume_with, stage_compact_zip,
 };
 pub use archive::{
     analyze_archive, detect_archive_format, fingerprint_archive_sha256,
@@ -58,6 +59,8 @@ use seven_zip::{
     seven_zip_archive_types, seven_zip_password_arg,
 };
 use seven_zip::{extract_with_password, validate_archive_container, verify_password};
+#[cfg(test)]
+use zipcrypto::ZipCryptoPreFilter;
 
 pub const DEFAULT_RECURSIVE_MAX_DEPTH: u32 = 5;
 pub const DEFAULT_RECURSIVE_MAX_ARCHIVES: u32 = 100;

@@ -6,6 +6,86 @@ use super::*;
 
 const END_SIZE: usize = 22;
 const END_SEARCH_SIZE: u64 = END_SIZE as u64 + u16::MAX as u64 + 20;
+const MAX_CENTRAL_DIRECTORY_SIZE: u64 = 64 * 1024 * 1024;
+pub(crate) const HASHCAT_PKZIP_INLINE_LIMIT: u64 = 320 * 1024;
+const COMPACT_AES_STAGE_LIMIT: u64 = 7 * 1024 * 1024;
+const ZIPCRYPTO_SAMPLE_CIPHER_LEN: usize = 512;
+const COMPACT_COPY_BUFFER_SIZE: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ZipEncryptionKind {
+    ZipCrypto,
+    WinZipAes,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ZipEncryptedEntry {
+    pub encryption: ZipEncryptionKind,
+    pub flags: u16,
+    pub compression_method: u16,
+    pub mod_time: u16,
+    pub crc32: u32,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub local_header_offset: u64,
+    cd_record: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SingleZipInspection {
+    pub base_offset: u64,
+    pub encrypted_entries: Vec<ZipEncryptedEntry>,
+}
+
+impl SingleZipInspection {
+    /// Select a minimal set of encrypted entries that fit within zip2john and
+    /// Hashcat inline limits so prepended or multi-file ZIPs do not copy huge payloads.
+    pub(crate) fn select_compact_entries_for_zip2john(&self) -> Vec<&ZipEncryptedEntry> {
+        let mut zipcrypto: Vec<&ZipEncryptedEntry> = self
+            .encrypted_entries
+            .iter()
+            .filter(|entry| {
+                entry.encryption == ZipEncryptionKind::ZipCrypto
+                    && entry.compressed_size <= HASHCAT_PKZIP_INLINE_LIMIT
+            })
+            .collect();
+        if !zipcrypto.is_empty() {
+            zipcrypto.sort_by_key(|entry| entry.compressed_size);
+            zipcrypto.truncate(3);
+            return zipcrypto;
+        }
+        let mut aes: Vec<&ZipEncryptedEntry> = self
+            .encrypted_entries
+            .iter()
+            .filter(|entry| {
+                entry.encryption == ZipEncryptionKind::WinZipAes
+                    && entry.compressed_size <= COMPACT_AES_STAGE_LIMIT
+            })
+            .collect();
+        if !aes.is_empty() {
+            aes.sort_by_key(|entry| entry.compressed_size);
+            aes.truncate(1);
+            return aes;
+        }
+        Vec::new()
+    }
+
+    pub(crate) fn should_use_zipcrypto_prefilter(&self) -> bool {
+        self.select_compact_entries_for_zip2john().is_empty()
+            && self
+                .encrypted_entries
+                .iter()
+                .any(|entry| entry.encryption == ZipEncryptionKind::ZipCrypto)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ZipCryptoEntrySample {
+    pub compression_method: u16,
+    pub check_bytes: Vec<u8>,
+    pub enc_header: [u8; 12],
+    pub sample_cipher: Vec<u8>,
+}
 
 pub(super) struct ZipVolumes {
     pub primary: PathBuf,
@@ -50,11 +130,577 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
 fn read_end(path: &Path) -> Result<Option<EndRecord>, RecoveryError> {
     let mut file = fs::File::open(path)?;
     let size = file.metadata()?.len();
+    read_end_from(&mut file, size)
+}
+
+fn read_end_from(file: &mut fs::File, size: u64) -> Result<Option<EndRecord>, RecoveryError> {
     let start = size.saturating_sub(END_SEARCH_SIZE);
     file.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::new();
     file.take(END_SEARCH_SIZE).read_to_end(&mut tail)?;
     Ok(find_end(&tail, start))
+}
+
+struct SingleZipDirectory {
+    base_offset: u64,
+    central_offset: u64,
+    central_size: u64,
+    entry_count: u64,
+}
+
+fn resolve_single_zip_directory(
+    file: &mut fs::File,
+    size: u64,
+) -> Result<Option<SingleZipDirectory>, RecoveryError> {
+    let Some(end) = read_end_from(file, size)? else {
+        return Ok(None);
+    };
+    if !end.is_single_disk() {
+        return Ok(None);
+    }
+    if let Some(locator) = end.locator {
+        let record_disk = u32_at(&locator, 4);
+        let record_offset = u64_at(&locator, 8);
+        let Some(locator_pos) = end.offset.checked_sub(20) else {
+            return Ok(None);
+        };
+        if record_disk != 0 {
+            return Ok(None);
+        }
+        let mut candidate_positions = Vec::with_capacity(2);
+        if record_offset
+            .checked_add(56)
+            .is_some_and(|n| n <= locator_pos)
+        {
+            candidate_positions.push((0u64, record_offset));
+        }
+        if let Some(record_pos) = locator_pos.checked_sub(56)
+            && let Some(base) = record_pos.checked_sub(record_offset)
+            && base > 0
+        {
+            candidate_positions.push((base, record_pos));
+        }
+        for (base, record_pos) in candidate_positions {
+            file.seek(SeekFrom::Start(record_pos))?;
+            let mut record = [0u8; 56];
+            if file.read_exact(&mut record).is_err() {
+                continue;
+            }
+            let record_size = u64_at(&record, 4);
+            if !record.starts_with(b"PK\x06\x06")
+                || record_size < 44
+                || record_pos
+                    .checked_add(12)
+                    .and_then(|n| n.checked_add(record_size))
+                    != Some(locator_pos)
+                || u32_at(&record, 16) != 0
+                || u32_at(&record, 20) != 0
+            {
+                continue;
+            }
+            let entry_count = u64_at(&record, 32);
+            let central_size = u64_at(&record, 40);
+            let central_offset = u64_at(&record, 48);
+            if entry_count == 0
+                || u64_at(&record, 24) != entry_count
+                || entry_count
+                    .checked_mul(46)
+                    .is_none_or(|min_size| central_size < min_size)
+                || base
+                    .checked_add(central_offset)
+                    .and_then(|n| n.checked_add(central_size))
+                    .is_none_or(|n| n > record_pos)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(SingleZipDirectory {
+                base_offset: base,
+                central_offset,
+                central_size,
+                entry_count,
+            }));
+        }
+        return Ok(None);
+    }
+
+    let entries = u16_at(&end.bytes, 10);
+    let directory_size = u64::from(u32_at(&end.bytes, 12));
+    let directory_offset = u64::from(u32_at(&end.bytes, 16));
+    if [4, 6, 8, 10]
+        .iter()
+        .any(|&at| u16_at(&end.bytes, at) == u16::MAX)
+        || [12, 16]
+            .iter()
+            .any(|&at| u32_at(&end.bytes, at) == u32::MAX)
+        || entries == 0
+        || entries != u16_at(&end.bytes, 8)
+        || directory_size < 46 * u64::from(entries)
+    {
+        return Ok(None);
+    }
+    let Some(base) = directory_size
+        .checked_add(directory_offset)
+        .and_then(|total| end.offset.checked_sub(total))
+    else {
+        return Ok(None);
+    };
+    Ok(Some(SingleZipDirectory {
+        base_offset: base,
+        central_offset: directory_offset,
+        central_size: directory_size,
+        entry_count: u64::from(entries),
+    }))
+}
+
+fn parse_zip64_extra(
+    extra: &[u8],
+    need_uncompressed: bool,
+    need_compressed: bool,
+    need_local_offset: bool,
+) -> Option<(Option<u64>, Option<u64>, Option<u64>)> {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = u16_at(extra, pos);
+        let data_size = usize::from(u16_at(extra, pos + 2));
+        pos += 4;
+        if pos + data_size > extra.len() {
+            return None;
+        }
+        if header_id == 0x0001 {
+            let field = &extra[pos..pos + data_size];
+            let mut cursor = 0usize;
+            let uncompressed = if need_uncompressed {
+                if cursor + 8 > field.len() {
+                    return None;
+                }
+                let value = u64_at(field, cursor);
+                cursor += 8;
+                Some(value)
+            } else {
+                None
+            };
+            let compressed = if need_compressed {
+                if cursor + 8 > field.len() {
+                    return None;
+                }
+                let value = u64_at(field, cursor);
+                cursor += 8;
+                Some(value)
+            } else {
+                None
+            };
+            let local_offset = if need_local_offset {
+                if cursor + 8 > field.len() {
+                    return None;
+                }
+                Some(u64_at(field, cursor))
+            } else {
+                None
+            };
+            return Some((uncompressed, compressed, local_offset));
+        }
+        pos += data_size;
+    }
+    None
+}
+
+fn patch_cd_local_offset(cd_record: &mut [u8], new_local_offset: u64) -> bool {
+    let raw_local = u32_at(cd_record, 42);
+    if raw_local != u32::MAX {
+        let Ok(offset32) = u32::try_from(new_local_offset) else {
+            return false;
+        };
+        cd_record[42..46].copy_from_slice(&offset32.to_le_bytes());
+        return true;
+    }
+    let need_uncompressed = u32_at(cd_record, 24) == u32::MAX;
+    let need_compressed = u32_at(cd_record, 20) == u32::MAX;
+    let name_len = usize::from(u16_at(cd_record, 28));
+    let extra_len = usize::from(u16_at(cd_record, 30));
+    let extra_start = 46 + name_len;
+    if extra_start + extra_len > cd_record.len() {
+        return false;
+    }
+    let extra = &mut cd_record[extra_start..extra_start + extra_len];
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = u16_at(extra, pos);
+        let data_size = usize::from(u16_at(extra, pos + 2));
+        pos += 4;
+        if pos + data_size > extra.len() {
+            return false;
+        }
+        if header_id == 0x0001 {
+            let offset_slot = usize::from(need_uncompressed) * 8 + usize::from(need_compressed) * 8;
+            if offset_slot + 8 > data_size {
+                return false;
+            }
+            extra[pos + offset_slot..pos + offset_slot + 8]
+                .copy_from_slice(&new_local_offset.to_le_bytes());
+            return true;
+        }
+        pos += data_size;
+    }
+    false
+}
+
+// A concatenated ZIP stores offsets relative to its own start, after the carrier.
+// Check both headers before accepting a footer beyond the normal signature scan.
+pub(super) fn has_appended_zip(file: &mut fs::File, size: u64) -> Result<bool, RecoveryError> {
+    let Some(dir) = resolve_single_zip_directory(file, size)? else {
+        return Ok(false);
+    };
+    file.seek(SeekFrom::Start(dir.base_offset + dir.central_offset))?;
+    let mut central = [0; 46];
+    file.read_exact(&mut central)?;
+    if !central.starts_with(b"PK\x01\x02") {
+        return Ok(false);
+    }
+    let disk_start = u16_at(&central, 34);
+    if disk_start != 0 && disk_start != u16::MAX {
+        return Ok(false);
+    }
+    let raw_local = u32_at(&central, 42);
+    let local_offset = if raw_local == u32::MAX {
+        let name_len = usize::from(u16_at(&central, 28));
+        let extra_len = usize::from(u16_at(&central, 30));
+        file.seek(SeekFrom::Current(name_len as i64))?;
+        let mut extra = vec![0u8; extra_len];
+        file.read_exact(&mut extra)?;
+        let Some((_, _, Some(offset))) = parse_zip64_extra(
+            &extra,
+            u32_at(&central, 24) == u32::MAX,
+            u32_at(&central, 20) == u32::MAX,
+            true,
+        ) else {
+            return Ok(false);
+        };
+        offset
+    } else {
+        u64::from(raw_local)
+    };
+    if local_offset
+        .checked_add(30)
+        .is_none_or(|n| n > dir.central_offset)
+    {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(dir.base_offset + local_offset))?;
+    let mut local = [0; 4];
+    file.read_exact(&mut local)?;
+    Ok(local == *b"PK\x03\x04")
+}
+
+pub(crate) fn inspect_single_zip(
+    path: &Path,
+) -> Result<Option<SingleZipInspection>, RecoveryError> {
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let Some(dir) = resolve_single_zip_directory(&mut file, size)? else {
+        return Ok(None);
+    };
+    if dir.central_size > MAX_CENTRAL_DIRECTORY_SIZE {
+        return Ok(None);
+    }
+    let cd_len = usize::try_from(dir.central_size).ok();
+    let Some(cd_len) = cd_len else {
+        return Ok(None);
+    };
+    file.seek(SeekFrom::Start(dir.base_offset + dir.central_offset))?;
+    let mut cd_bytes = vec![0u8; cd_len];
+    file.read_exact(&mut cd_bytes)?;
+
+    let mut pos = 0usize;
+    let mut encrypted_entries = Vec::new();
+    for _ in 0..dir.entry_count {
+        if pos + 46 > cd_bytes.len() || !cd_bytes[pos..].starts_with(b"PK\x01\x02") {
+            return Ok(None);
+        }
+        let header = &cd_bytes[pos..pos + 46];
+        let flags = u16_at(header, 8);
+        let compression_method = u16_at(header, 10);
+        let mod_time = u16_at(header, 12);
+        let crc32 = u32_at(header, 16);
+        let raw_comp = u32_at(header, 20);
+        let raw_uncomp = u32_at(header, 24);
+        let name_len = usize::from(u16_at(header, 28));
+        let extra_len = usize::from(u16_at(header, 30));
+        let comment_len = usize::from(u16_at(header, 32));
+        let raw_local = u32_at(header, 42);
+        let record_len = 46usize
+            .checked_add(name_len)
+            .and_then(|n| n.checked_add(extra_len))
+            .and_then(|n| n.checked_add(comment_len));
+        let Some(record_len) = record_len.filter(|len| pos + len <= cd_bytes.len()) else {
+            return Ok(None);
+        };
+        let name = &cd_bytes[pos + 46..pos + 46 + name_len];
+        let extra = &cd_bytes[pos + 46 + name_len..pos + 46 + name_len + extra_len];
+
+        let mut uncompressed_size = u64::from(raw_uncomp);
+        let mut compressed_size = u64::from(raw_comp);
+        let mut local_header_offset = u64::from(raw_local);
+        if raw_uncomp == u32::MAX || raw_comp == u32::MAX || raw_local == u32::MAX {
+            let Some((u, c, o)) = parse_zip64_extra(
+                extra,
+                raw_uncomp == u32::MAX,
+                raw_comp == u32::MAX,
+                raw_local == u32::MAX,
+            ) else {
+                return Ok(None);
+            };
+            if let Some(value) = u {
+                uncompressed_size = value;
+            }
+            if let Some(value) = c {
+                compressed_size = value;
+            }
+            if let Some(value) = o {
+                local_header_offset = value;
+            }
+        }
+
+        if (flags & 0x0001) != 0 && !name.ends_with(b"/") && compressed_size > 0 {
+            let encryption = if compression_method == 99 {
+                ZipEncryptionKind::WinZipAes
+            } else {
+                ZipEncryptionKind::ZipCrypto
+            };
+            let min_payload = if encryption == ZipEncryptionKind::ZipCrypto {
+                12
+            } else {
+                18
+            };
+            if compressed_size >= min_payload
+                && local_header_offset
+                    .checked_add(30)
+                    .is_some_and(|n| n <= dir.central_offset)
+            {
+                encrypted_entries.push(ZipEncryptedEntry {
+                    encryption,
+                    flags,
+                    compression_method,
+                    mod_time,
+                    crc32,
+                    compressed_size,
+                    uncompressed_size,
+                    local_header_offset,
+                    cd_record: cd_bytes[pos..pos + record_len].to_vec(),
+                });
+            }
+        }
+        pos += record_len;
+    }
+
+    if let Some(first) = encrypted_entries.first() {
+        file.seek(SeekFrom::Start(dir.base_offset + first.local_header_offset))?;
+        let mut sig = [0u8; 4];
+        if file.read_exact(&mut sig).is_err() || sig != *b"PK\x03\x04" {
+            return Ok(None);
+        }
+    }
+
+    Ok(Some(SingleZipInspection {
+        base_offset: dir.base_offset,
+        encrypted_entries,
+    }))
+}
+
+/// Build a minimal, offset-0 single-disk ZIP containing only the selected
+/// encrypted entries so zip2john handles prepended/carrier ZIPs without
+/// scanning or copying large prefixes or payloads.
+pub(crate) fn stage_compact_zip(
+    source: &Path,
+    base_offset: u64,
+    entries: &[&ZipEncryptedEntry],
+    destination: &Path,
+    cancellation: &CancellationToken,
+) -> Result<(), RecoveryError> {
+    if entries.is_empty() || entries.len() > usize::from(u16::MAX) {
+        return Err(RecoveryError::Message(
+            "无法为 ZIP 哈希提取构造有效条目。".into(),
+        ));
+    }
+    let mut input = fs::File::open(source)?;
+    let out_file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)?;
+    let mut output = BufWriter::with_capacity(COMPACT_COPY_BUFFER_SIZE, out_file);
+    let mut written = 0u64;
+    let mut patched_cd: Vec<Vec<u8>> = Vec::with_capacity(entries.len());
+    let mut copy_buf = vec![0u8; COMPACT_COPY_BUFFER_SIZE];
+
+    let result = (|| -> Result<(), RecoveryError> {
+        for entry in entries {
+            ensure_not_cancelled(cancellation)?;
+            let new_local_offset = written;
+            let source_local_pos = base_offset
+                .checked_add(entry.local_header_offset)
+                .ok_or_else(|| RecoveryError::Message("ZIP 本地文件头偏移溢出。".into()))?;
+            input.seek(SeekFrom::Start(source_local_pos))?;
+            let mut local_header = [0u8; 30];
+            input.read_exact(&mut local_header)?;
+            if !local_header.starts_with(b"PK\x03\x04") {
+                return Err(RecoveryError::Message("ZIP 本地文件头签名无效。".into()));
+            }
+            let local_name_len = usize::from(u16_at(&local_header, 26));
+            let local_extra_len = usize::from(u16_at(&local_header, 28));
+            let mut local_tail = vec![0u8; local_name_len + local_extra_len];
+            input.read_exact(&mut local_tail)?;
+
+            output.write_all(&local_header)?;
+            output.write_all(&local_tail)?;
+            written = written
+                .checked_add(30 + local_tail.len() as u64)
+                .ok_or_else(|| RecoveryError::Message("暂存 ZIP 大小溢出。".into()))?;
+
+            let mut remaining = entry.compressed_size;
+            while remaining > 0 {
+                ensure_not_cancelled(cancellation)?;
+                let want = remaining.min(copy_buf.len() as u64) as usize;
+                input.read_exact(&mut copy_buf[..want])?;
+                output.write_all(&copy_buf[..want])?;
+                written = written
+                    .checked_add(want as u64)
+                    .ok_or_else(|| RecoveryError::Message("暂存 ZIP 大小溢出。".into()))?;
+                remaining -= want as u64;
+            }
+
+            if (entry.flags & 0x0008) != 0 {
+                output.write_all(b"PK\x07\x08")?;
+                output.write_all(&entry.crc32.to_le_bytes())?;
+                if entry.compressed_size > u64::from(u32::MAX)
+                    || entry.uncompressed_size > u64::from(u32::MAX)
+                {
+                    output.write_all(&entry.compressed_size.to_le_bytes())?;
+                    output.write_all(&entry.uncompressed_size.to_le_bytes())?;
+                    written += 24;
+                } else {
+                    output.write_all(&(entry.compressed_size as u32).to_le_bytes())?;
+                    output.write_all(&(entry.uncompressed_size as u32).to_le_bytes())?;
+                    written += 16;
+                }
+            }
+
+            let mut cd = entry.cd_record.clone();
+            if !patch_cd_local_offset(&mut cd, new_local_offset) {
+                return Err(RecoveryError::Message(
+                    "无法重写暂存 ZIP 中央目录偏移。".into(),
+                ));
+            }
+            patched_cd.push(cd);
+        }
+
+        let cd_offset = u32::try_from(written)
+            .map_err(|_| RecoveryError::Message("暂存 ZIP 偏移超出 32 位范围。".into()))?;
+        let mut cd_size = 0u64;
+        for cd in &patched_cd {
+            output.write_all(cd)?;
+            cd_size += cd.len() as u64;
+        }
+        let cd_size = u32::try_from(cd_size)
+            .map_err(|_| RecoveryError::Message("暂存 ZIP 目录超出 32 位范围。".into()))?;
+        let count = entries.len() as u16;
+        let mut eocd = [0u8; END_SIZE];
+        eocd[..4].copy_from_slice(b"PK\x05\x06");
+        eocd[8..10].copy_from_slice(&count.to_le_bytes());
+        eocd[10..12].copy_from_slice(&count.to_le_bytes());
+        eocd[12..16].copy_from_slice(&cd_size.to_le_bytes());
+        eocd[16..20].copy_from_slice(&cd_offset.to_le_bytes());
+        output.write_all(&eocd)?;
+        output.flush()?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        drop(output);
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+pub(crate) fn extract_zipcrypto_samples(
+    source: &Path,
+    inspection: &SingleZipInspection,
+) -> Result<Vec<ZipCryptoEntrySample>, RecoveryError> {
+    let mut entries: Vec<&ZipEncryptedEntry> = inspection
+        .encrypted_entries
+        .iter()
+        .filter(|entry| entry.encryption == ZipEncryptionKind::ZipCrypto)
+        .collect();
+    entries.sort_by_key(|entry| entry.compressed_size);
+    entries.truncate(3);
+
+    let mut file = fs::File::open(source)?;
+    let mut samples = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(local_pos) = inspection
+            .base_offset
+            .checked_add(entry.local_header_offset)
+        else {
+            return Ok(Vec::new());
+        };
+        file.seek(SeekFrom::Start(local_pos))?;
+        let mut local = [0u8; 30];
+        if file.read_exact(&mut local).is_err() || !local.starts_with(b"PK\x03\x04") {
+            return Ok(Vec::new());
+        }
+        let local_flags = u16_at(&local, 6);
+        let local_method = u16_at(&local, 8);
+        let local_mod_time = u16_at(&local, 10);
+        let local_crc = u32_at(&local, 14);
+        let local_name_len = u64::from(u16_at(&local, 26));
+        let local_extra_len = u64::from(u16_at(&local, 28));
+        file.seek(SeekFrom::Current((local_name_len + local_extra_len) as i64))?;
+
+        let mut enc_header = [0u8; 12];
+        if file.read_exact(&mut enc_header).is_err() {
+            return Ok(Vec::new());
+        }
+        let sample_len = (entry.compressed_size.saturating_sub(12))
+            .min(ZIPCRYPTO_SAMPLE_CIPHER_LEN as u64) as usize;
+        let mut sample_cipher = vec![0u8; sample_len];
+        if sample_len > 0 && file.read_exact(&mut sample_cipher).is_err() {
+            return Ok(Vec::new());
+        }
+
+        let mut check_bytes = Vec::with_capacity(4);
+        let mut push_unique = |byte: u8| {
+            if !check_bytes.contains(&byte) {
+                check_bytes.push(byte);
+            }
+        };
+        if (entry.flags & 0x0008) != 0 || (local_flags & 0x0008) != 0 {
+            push_unique((entry.mod_time >> 8) as u8);
+            push_unique((local_mod_time >> 8) as u8);
+            if entry.crc32 != 0 {
+                push_unique((entry.crc32 >> 24) as u8);
+            }
+            if local_crc != 0 {
+                push_unique((local_crc >> 24) as u8);
+            }
+        } else {
+            push_unique((entry.crc32 >> 24) as u8);
+            if local_crc != 0 {
+                push_unique((local_crc >> 24) as u8);
+            }
+        }
+
+        let compression_method = if local_method == entry.compression_method {
+            entry.compression_method
+        } else {
+            u16::MAX
+        };
+        samples.push(ZipCryptoEntrySample {
+            compression_method,
+            check_bytes,
+            enc_header,
+            sample_cipher,
+        });
+    }
+    Ok(samples)
 }
 
 fn find_end(tail: &[u8], start: u64) -> Option<EndRecord> {

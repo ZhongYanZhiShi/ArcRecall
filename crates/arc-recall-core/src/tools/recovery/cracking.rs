@@ -1,16 +1,16 @@
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
-#[cfg(test)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::super::john::{SevenZipConverter, resolve_seven_zip_converter};
 use super::super::runner::{
     CancellationToken, ProcessRequest, run_process, strawberry_perl_path_entries,
 };
+use super::archive::{inspect_single_zip, stage_compact_zip};
+use super::zipcrypto::ZipCryptoPreFilter;
 use super::{
     ArchiveFormat, RecoveryCapabilities, RecoveryComputeDevice, RecoveryComputeMode, RecoveryError,
     RecoveryInput, RecoveryJob, RecoveryMethodCapability, RecoveryPhase, RecoveryResult,
@@ -18,6 +18,10 @@ use super::{
     extract_with_password, path_for_display, process_failure, run_checked, success_result,
     verify_password,
 };
+
+const MAX_CONVERTER_STAGE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+const PREFILTER_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+const PREFILTER_CHECKPOINT_BATCH: u64 = 50_000;
 
 const HASHCAT_ARCHIVE_MODES: [u32; 13] = [
     11600, 12500, 13000, 13600, 17200, 17210, 17220, 17225, 17230, 17240, 17250, 23700, 23800,
@@ -48,6 +52,46 @@ pub(super) fn recover_with_dictionary(
 ) -> Result<RecoveryResult, RecoveryError> {
     let job = input.job;
     let mut fallback_reasons = Vec::new();
+    let single_zip_inspection = if format == ArchiveFormat::Zip && archive_paths.len() == 1 {
+        inspect_single_zip(&job.archive_path).ok().flatten()
+    } else {
+        None
+    };
+    let zipcrypto_prefilter = single_zip_inspection.as_ref().and_then(|inspection| {
+        ZipCryptoPreFilter::from_inspection(&job.archive_path, inspection)
+            .ok()
+            .flatten()
+    });
+    if single_zip_inspection
+        .as_ref()
+        .is_some_and(|inspection| inspection.should_use_zipcrypto_prefilter())
+        && let Some(filter) = zipcrypto_prefilter.as_ref()
+    {
+        let verified_candidates = HashSet::new();
+        report(RecoveryUpdate::progress(
+            RecoveryPhase::Internal,
+            "7-Zip CPU",
+            "检测到超大 ZipCrypto 归档（超出 Hashcat 320 KiB 内联上限），正在使用 ZipCrypto 快速预筛配合 7-Zip CPU 验密。",
+            0,
+            job.dictionary_count,
+        ));
+        if let Some(result) = run_internal_dictionary(
+            input,
+            tools,
+            cancellation,
+            report,
+            &verified_candidates,
+            None,
+            Some(filter),
+        )? {
+            return Ok(result);
+        }
+        return Ok(exhausted_result(
+            job,
+            "ZipCrypto 快速预筛与 7-Zip CPU 验密已完成，当前字典未命中密码。",
+        ));
+    }
+
     let records = if format == ArchiveFormat::Zip && archive_paths.len() > 1 {
         // zip2john's central-directory reader only supports single-file ZIPs.
         // A hash obtained from one part is not evidence about the whole set.
@@ -250,6 +294,7 @@ pub(super) fn recover_with_dictionary(
         report,
         &verified_candidates,
         None,
+        zipcrypto_prefilter.as_ref(),
     )? {
         return Ok(result);
     }
@@ -557,6 +602,7 @@ pub(super) fn finish_external_dictionary(
         report,
         already_verified,
         Some(covered_password_bytes),
+        None,
     )? {
         return Ok(result);
     }
@@ -573,6 +619,7 @@ fn run_internal_dictionary(
     report: &mut impl FnMut(RecoveryUpdate),
     already_verified: &HashSet<String>,
     covered_password_bytes: Option<usize>,
+    zipcrypto_filter: Option<&ZipCryptoPreFilter>,
 ) -> Result<Option<RecoveryResult>, RecoveryError> {
     let job = input.job;
     let file = fs::File::open(&job.dictionary_path)?;
@@ -587,6 +634,8 @@ fn run_internal_dictionary(
     reader.seek(SeekFrom::Start(cursor.offset))?;
     let mut offset = cursor.offset;
     let mut attempted = cursor.attempted;
+    let mut last_checkpoint_attempted = attempted;
+    let mut last_prefilter_report = Instant::now();
     let save_cursor = |offset, attempted| {
         checkpoint::save_cpu_cursor(
             job,
@@ -623,6 +672,32 @@ fn run_internal_dictionary(
             // The next actual verification persists the entire preceding offset.
             continue;
         }
+        if let Some(filter) = zipcrypto_filter
+            && !filter.might_match(&line)
+        {
+            if attempted.saturating_sub(last_checkpoint_attempted) >= PREFILTER_CHECKPOINT_BATCH {
+                save_cursor(offset, attempted)?;
+                last_checkpoint_attempted = attempted;
+            }
+            if last_prefilter_report.elapsed() >= PREFILTER_PROGRESS_INTERVAL {
+                let mut update = RecoveryUpdate::progress(
+                    RecoveryPhase::Internal,
+                    "7-Zip CPU",
+                    "ZipCrypto 快速预筛正在检查字典。",
+                    attempted,
+                    job.dictionary_count,
+                );
+                update.dictionary_progress = Some(super::DictionaryProgress {
+                    current_index: Some(attempted),
+                    candidate: Some(candidate_preview(&line)),
+                    percent: None,
+                    batch: false,
+                });
+                report(update);
+                last_prefilter_report = Instant::now();
+            }
+            continue;
+        }
         let mut update = RecoveryUpdate::progress(
             RecoveryPhase::Internal,
             "7-Zip CPU",
@@ -656,6 +731,7 @@ fn run_internal_dictionary(
                         reported_oversized_candidate = true;
                     }
                     save_cursor(offset, attempted)?;
+                    last_checkpoint_attempted = attempted;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -677,6 +753,12 @@ fn run_internal_dictionary(
             )));
         }
         save_cursor(offset, attempted)?;
+        last_checkpoint_attempted = attempted;
+        last_prefilter_report = Instant::now();
+    }
+
+    if attempted > last_checkpoint_attempted {
+        save_cursor(offset, attempted)?;
     }
 
     report(RecoveryUpdate::progress(
@@ -692,6 +774,210 @@ fn run_internal_dictionary(
     Ok(None)
 }
 
+struct StagedConverterInput {
+    current_dir: PathBuf,
+    relative_arg: OsString,
+    temp_file: Option<PathBuf>,
+}
+
+impl Drop for StagedConverterInput {
+    fn drop(&mut self) {
+        if let Some(path) = &self.temp_file {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Cygwin-based Windows *2john binaries fail to open quoted non-ASCII filenames
+/// (e.g. filenames with both Chinese characters and spaces) and expand glob
+/// metacharacters in unquoted filenames.
+fn is_safe_cygwin_filename(name: &OsStr) -> bool {
+    let Some(text) = name.to_str() else {
+        return false;
+    };
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+#[cfg(windows)]
+fn windows_short_ascii_filename(path: &Path) -> Option<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let required = unsafe { GetShortPathNameW(wide.as_ptr(), std::ptr::null_mut(), 0) };
+    if required == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; required as usize];
+    let written = unsafe { GetShortPathNameW(wide.as_ptr(), buffer.as_mut_ptr(), required) };
+    if written == 0 || written >= required {
+        return None;
+    }
+    let short_path = PathBuf::from(OsString::from_wide(&buffer[..written as usize]));
+    let file_name = short_path.file_name()?;
+    is_safe_cygwin_filename(file_name).then(|| file_name.to_os_string())
+}
+
+#[cfg(not(windows))]
+fn windows_short_ascii_filename(_path: &Path) -> Option<OsString> {
+    None
+}
+
+fn copy_for_converter_staging(
+    source: &Path,
+    destination: &Path,
+    cancellation: &CancellationToken,
+) -> Result<(), RecoveryError> {
+    let mut input = fs::File::open(source)?;
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(destination)?;
+    let mut buffer = vec![0u8; 64 * 1024];
+    let result = (|| -> Result<(), RecoveryError> {
+        loop {
+            ensure_not_cancelled(cancellation)?;
+            let count = input.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            output.write_all(&buffer[..count])?;
+        }
+        output.flush()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        drop(output);
+        let _ = fs::remove_file(destination);
+    }
+    result
+}
+
+fn prepare_converter_input(
+    job: &RecoveryJob,
+    format: ArchiveFormat,
+    cancellation: &CancellationToken,
+) -> Result<StagedConverterInput, RecoveryError> {
+    let archive = job.archive_path.canonicalize()?;
+    let filename = archive
+        .file_name()
+        .ok_or_else(|| RecoveryError::Message("无法确定归档文件名。".into()))?;
+    let parent = archive
+        .parent()
+        .ok_or_else(|| RecoveryError::Message("无法确定归档所在目录。".into()))?;
+    let safe_name = is_safe_cygwin_filename(filename);
+
+    let zip_inspection = if format == ArchiveFormat::Zip {
+        inspect_single_zip(&archive).ok().flatten()
+    } else {
+        None
+    };
+
+    // Appended/prepended ZIPs (e.g. MP4/PNG + ZIP) store central-directory
+    // offsets relative to the ZIP start. zip2john's CD parser fails and its
+    // 4-byte legacy scan misses unaligned signatures (offset % 4 != 0).
+    if let Some(inspection) = zip_inspection.as_ref()
+        && inspection.base_offset > 0
+    {
+        let selected = inspection.select_compact_entries_for_zip2john();
+        if !selected.is_empty() {
+            fs::create_dir_all(&job.work_directory)?;
+            let staged_name = "converter-input.zip";
+            let staged_path = job.work_directory.join(staged_name);
+            let _ = fs::remove_file(&staged_path);
+            stage_compact_zip(
+                &archive,
+                inspection.base_offset,
+                &selected,
+                &staged_path,
+                cancellation,
+            )?;
+            return Ok(StagedConverterInput {
+                current_dir: job.work_directory.clone(),
+                relative_arg: Path::new(".").join(staged_name).into_os_string(),
+                temp_file: Some(staged_path),
+            });
+        }
+    }
+
+    if safe_name {
+        return Ok(StagedConverterInput {
+            current_dir: parent.to_path_buf(),
+            relative_arg: Path::new(".").join(filename).into_os_string(),
+            temp_file: None,
+        });
+    }
+
+    let staged_name = format!("converter-input.{}", format.extension());
+    let staged_path = job.work_directory.join(&staged_name);
+    if fs::create_dir_all(&job.work_directory).is_ok() {
+        let _ = fs::remove_file(&staged_path);
+        if fs::hard_link(&archive, &staged_path).is_ok() {
+            return Ok(StagedConverterInput {
+                current_dir: job.work_directory.clone(),
+                relative_arg: Path::new(".").join(&staged_name).into_os_string(),
+                temp_file: Some(staged_path),
+            });
+        }
+    }
+
+    if let Some(short_name) = windows_short_ascii_filename(&archive) {
+        return Ok(StagedConverterInput {
+            current_dir: parent.to_path_buf(),
+            relative_arg: Path::new(".").join(short_name).into_os_string(),
+            temp_file: None,
+        });
+    }
+
+    if let Some(inspection) = zip_inspection.as_ref() {
+        let selected = inspection.select_compact_entries_for_zip2john();
+        if !selected.is_empty() {
+            fs::create_dir_all(&job.work_directory)?;
+            let _ = fs::remove_file(&staged_path);
+            stage_compact_zip(
+                &archive,
+                inspection.base_offset,
+                &selected,
+                &staged_path,
+                cancellation,
+            )?;
+            return Ok(StagedConverterInput {
+                current_dir: job.work_directory.clone(),
+                relative_arg: Path::new(".").join(&staged_name).into_os_string(),
+                temp_file: Some(staged_path),
+            });
+        }
+    }
+
+    if archive
+        .metadata()
+        .is_ok_and(|meta| meta.len() <= MAX_CONVERTER_STAGE_COPY_BYTES)
+        && fs::create_dir_all(&job.work_directory).is_ok()
+    {
+        let _ = fs::remove_file(&staged_path);
+        copy_for_converter_staging(&archive, &staged_path, cancellation)?;
+        return Ok(StagedConverterInput {
+            current_dir: job.work_directory.clone(),
+            relative_arg: Path::new(".").join(&staged_name).into_os_string(),
+            temp_file: Some(staged_path),
+        });
+    }
+
+    Ok(StagedConverterInput {
+        current_dir: parent.to_path_buf(),
+        relative_arg: Path::new(".").join(filename).into_os_string(),
+        temp_file: None,
+    })
+}
+
 pub(super) fn extract_hashes(
     job: &RecoveryJob,
     tools: &RecoveryToolPaths,
@@ -699,7 +985,8 @@ pub(super) fn extract_hashes(
     archive_paths: &[PathBuf],
     cancellation: &CancellationToken,
 ) -> Result<Vec<HashRecord>, RecoveryError> {
-    let request = hash_extraction_request(job, tools, format, archive_paths)?;
+    let (request, _staged) =
+        hash_extraction_request_with_staging(job, tools, format, archive_paths, cancellation)?;
     let output = run_checked(&request, cancellation)?;
     if !output.success && output.stdout.trim().is_empty() {
         return Err(process_failure(converter_name(format), &output));
@@ -707,14 +994,33 @@ pub(super) fn extract_hashes(
     Ok(parse_hash_records(&output.stdout))
 }
 
+#[cfg(test)]
 fn hash_extraction_request(
     job: &RecoveryJob,
     tools: &RecoveryToolPaths,
     format: ArchiveFormat,
     archive_paths: &[PathBuf],
 ) -> Result<ProcessRequest, RecoveryError> {
+    let (request, _staged) = hash_extraction_request_with_staging(
+        job,
+        tools,
+        format,
+        archive_paths,
+        &CancellationToken::default(),
+    )?;
+    Ok(request)
+}
+
+fn hash_extraction_request_with_staging(
+    job: &RecoveryJob,
+    tools: &RecoveryToolPaths,
+    format: ArchiveFormat,
+    archive_paths: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> Result<(ProcessRequest, Option<StagedConverterInput>), RecoveryError> {
     let john_dir = &tools.john_tools_directory;
     let mut current_dir = john_dir.clone();
+    let mut staged = None;
     let (program, args, uses_perl) = match format {
         ArchiveFormat::Tar | ArchiveFormat::Gzip | ArchiveFormat::Xz => {
             return Err(RecoveryError::UnsupportedFormat);
@@ -735,22 +1041,17 @@ fn hash_extraction_request(
             }
         }
         ArchiveFormat::Zip | ArchiveFormat::Rar3 | ArchiveFormat::Rar5 => {
-            let archive = job.archive_path.canonicalize()?;
-            let filename = archive
-                .file_name()
-                .ok_or_else(|| RecoveryError::Message("无法确定归档文件名。".into()))?;
-            // Windows *2john tools can mis-handle verbatim paths and quoted
-            // Unicode/glob characters in parent directories. Only the child
-            // changes directory; keep its input relative and prefix option-like
-            // filenames with './'. No archive copy or global cwd change is needed.
-            current_dir = archive.parent().unwrap().to_path_buf();
+            let input = prepare_converter_input(job, format, cancellation)?;
+            current_dir = input.current_dir.clone();
+            let relative_arg = input.relative_arg.clone();
+            staged = Some(input);
             (
                 john_dir.join(if format == ArchiveFormat::Zip {
                     "zip2john.exe"
                 } else {
                     "rar2john.exe"
                 }),
-                vec![Path::new(".").join(filename).into_os_string()],
+                vec![relative_arg],
                 false,
             )
         }
@@ -774,7 +1075,7 @@ fn hash_extraction_request(
     }
     request.timeout = Duration::from_secs(10 * 60);
     request.max_output_bytes = 16 * 1024 * 1024;
-    Ok(request)
+    Ok((request, staged))
 }
 
 pub(super) fn seven_zip_converter_archive_args(archive_paths: &[PathBuf]) -> Vec<OsString> {

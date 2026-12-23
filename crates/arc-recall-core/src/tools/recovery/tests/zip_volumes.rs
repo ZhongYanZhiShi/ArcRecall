@@ -244,6 +244,35 @@ fn ordinary_zip_bytes(directory: &Path) -> Vec<u8> {
 }
 
 #[test]
+fn large_media_prefix_allows_zip_only_with_matching_directory_and_local_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("视频载体.mp4");
+    let mut media = vec![0; 5 * 1024 * 1024];
+    media[4..12].copy_from_slice(b"ftypisom");
+    let start = media.len();
+    media.extend(ordinary_zip_bytes(dir.path()));
+    media.extend(b"note");
+    let comment_length = media.len() - 6;
+    media[comment_length..comment_length + 2].copy_from_slice(&4u16.to_le_bytes());
+    fs::write(&path, &media).unwrap();
+    assert_eq!(analyze_archive(&path).unwrap().format, ArchiveFormat::Zip);
+    assert_eq!(
+        detect_nested_archive_format(&path).unwrap(),
+        ArchiveFormat::Zip
+    );
+
+    for offset in [start + 4, start + 345] {
+        media[offset] = 0;
+        fs::write(&path, &media).unwrap();
+        assert!(matches!(
+            analyze_archive(&path),
+            Err(RecoveryError::UnsupportedFormat)
+        ));
+        media[offset] = b'P';
+    }
+}
+
+#[test]
 fn zip_volumes_numbered_parts_allow_directory_records_across_boundaries() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = ordinary_zip_bytes(dir.path());
@@ -580,4 +609,310 @@ fn zip_volumes_extract_from_every_disk_with_real_seven_zip() {
             payload
         );
     }
+}
+
+fn locate_test_john_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("ARC_RECALL_TEST_JOHN_DIR") {
+        let path = PathBuf::from(dir);
+        if path.join("zip2john.exe").is_file() {
+            return Some(path);
+        }
+    }
+    let workspace_john = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("debug-tools")
+        .join("john")
+        .join("1.9.0-jumbo-1")
+        .join("run");
+    workspace_john
+        .join("zip2john.exe")
+        .is_file()
+        .then_some(workspace_john)
+}
+
+#[test]
+fn unaligned_media_carrier_zip_stages_compact_archive_and_extracts_hashes() {
+    let Some(seven_zip) = locate_seven_zip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let payload = dir.path().join("资料.txt");
+    fs::write(&payload, b"compact-staging-carrier-payload-1234567890").unwrap();
+    let password = "carrier-zip-pass-42";
+
+    // Unaligned prefix (> 4 MiB and offset % 4 == 1) reproduces the exact
+    // zip2john central-directory and 4-byte legacy scanner failure conditions.
+    let prefix_len = 5 * 1024 * 1024 + 1;
+    let mut prefix = vec![0u8; prefix_len];
+    prefix[4..12].copy_from_slice(b"ftypisom");
+
+    for (label, method_args) in [
+        ("zipcrypto", vec!["-mm=Deflate"]),
+        ("aes256", vec!["-mem=AES256"]),
+    ] {
+        let raw_zip = dir.path().join(format!("raw-{label}.zip"));
+        let mut args = vec!["a", "-tzip", "-y"];
+        args.extend(method_args);
+        let pw_arg = format!("-p{password}");
+        args.push(&pw_arg);
+        args.push(raw_zip.to_str().unwrap());
+        args.push(payload.to_str().unwrap());
+        run_seven_zip(&seven_zip, &args);
+
+        let carrier = dir
+            .path()
+            .join(format!("[测试分组] 视频载体 {label} - 副本.mp4"));
+        let mut combined = prefix.clone();
+        combined.extend(fs::read(&raw_zip).unwrap());
+        fs::write(&carrier, &combined).unwrap();
+
+        assert_eq!(
+            analyze_archive(&carrier).unwrap().format,
+            ArchiveFormat::Zip
+        );
+        let inspection = inspect_single_zip(&carrier).unwrap().unwrap();
+        assert_eq!(inspection.base_offset, prefix_len as u64);
+        assert_eq!(inspection.encrypted_entries.len(), 1);
+        let selected = inspection.select_compact_entries_for_zip2john();
+        assert_eq!(selected.len(), 1);
+
+        let staged = dir.path().join(format!("staged-{label}.zip"));
+        stage_compact_zip(
+            &carrier,
+            inspection.base_offset,
+            &selected,
+            &staged,
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(staged.metadata().unwrap().len() < 16 * 1024);
+
+        let tools = RecoveryToolPaths {
+            seven_zip: seven_zip.clone(),
+            hashcat: dir.path().join("unused"),
+            john_tools_directory: locate_test_john_dir().unwrap_or_else(|| dir.path().join("none")),
+            perl: dir.path().join("unused"),
+        };
+        assert!(
+            verify_password(&staged, password, &tools, &CancellationToken::default()).unwrap(),
+            "{label}: staged compact ZIP must verify with real 7-Zip"
+        );
+
+        if tools.john_tools_directory.join("zip2john.exe").is_file() {
+            let work = dir.path().join(format!("work-{label}"));
+            fs::create_dir(&work).unwrap();
+            let job = RecoveryJob {
+                archive_path: carrier.clone(),
+                output_directory: dir.path().join(format!("out-{label}")),
+                dictionary_path: dir.path().join("unused.dict"),
+                dictionary_count: 0,
+                known_password: None,
+                checkpoint: None,
+                work_directory: work.clone(),
+            };
+            let records = extract_hashes(
+                &job,
+                &tools,
+                ArchiveFormat::Zip,
+                std::slice::from_ref(&carrier),
+                &CancellationToken::default(),
+            )
+            .unwrap();
+            assert!(
+                !records.is_empty(),
+                "{label}: zip2john must emit a usable hash for unaligned carrier + Chinese/space filename"
+            );
+            assert!(
+                !work.join("converter-input.zip").exists(),
+                "{label}: temporary staged ZIP must be cleaned up"
+            );
+        }
+    }
+}
+
+#[test]
+fn unicode_and_space_filenames_extract_hashes_for_zip_and_rar_converters() {
+    let Some(john_dir) = locate_test_john_dir() else {
+        return;
+    };
+    let Some(seven_zip) = locate_seven_zip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let tools = RecoveryToolPaths {
+        seven_zip: seven_zip.clone(),
+        hashcat: dir.path().join("unused"),
+        john_tools_directory: john_dir,
+        perl: dir.path().join("unused"),
+    };
+
+    let payload = dir.path().join("资料.txt");
+    fs::write(&payload, b"unicode-space-filename-test").unwrap();
+    let zip_path = dir.path().join("加密 归档 - 副本.zip");
+    create_encrypted_archive(&seven_zip, "-tzip", "password", &zip_path, &payload);
+    let rar_path = dir.path().join("加密 归档 - 副本.rar");
+    fs::write(
+        &rar_path,
+        include_bytes!("../../../../tests/fixtures/rar/rar5-p0-password.rar"),
+    )
+    .unwrap();
+
+    for (archive, format) in [
+        (zip_path, ArchiveFormat::Zip),
+        (rar_path, ArchiveFormat::Rar5),
+    ] {
+        let job = RecoveryJob {
+            archive_path: archive.clone(),
+            output_directory: dir.path().join("unused-out"),
+            dictionary_path: dir.path().join("unused-dict"),
+            dictionary_count: 0,
+            known_password: None,
+            checkpoint: None,
+            work_directory: work.clone(),
+        };
+        let records = extract_hashes(
+            &job,
+            &tools,
+            format,
+            std::slice::from_ref(&archive),
+            &CancellationToken::default(),
+        )
+        .unwrap();
+        assert!(
+            !records.is_empty(),
+            "{format:?}: converter must handle filenames containing both Unicode and spaces"
+        );
+    }
+}
+
+#[test]
+fn oversized_single_entry_zipcrypto_carrier_recovers_via_prefilter_without_zip2john() {
+    let Some(seven_zip) = locate_seven_zip() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let password = "oversized-zipcrypto-pass-99";
+
+    // Generate ~450 KiB of moderately compressible pseudo-random data so Deflate
+    // produces a > 320 KiB compressed entry (above Hashcat -m 17200's limit).
+    let payload_path = dir.path().join("大图.bin");
+    let mut state: u64 = 0x1234_5678_9abc_def0;
+    let mut payload = vec![0u8; 460 * 1024];
+    for (index, byte) in payload.iter_mut().enumerate() {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *byte = if index % 5 == 0 {
+            0
+        } else {
+            (state >> 32) as u8
+        };
+    }
+    fs::write(&payload_path, &payload).unwrap();
+
+    let raw_zip = dir.path().join("raw-oversized.zip");
+    run_seven_zip(
+        &seven_zip,
+        &[
+            "a",
+            "-tzip",
+            "-mm=Deflate",
+            &format!("-p{password}"),
+            "-y",
+            raw_zip.to_str().unwrap(),
+            payload_path.to_str().unwrap(),
+        ],
+    );
+
+    let carrier = dir.path().join("视频载体 - 副本.mp4");
+    let prefix_len = 5 * 1024 * 1024 + 1;
+    let mut combined = vec![0u8; prefix_len];
+    combined[4..12].copy_from_slice(b"ftypisom");
+    combined.extend(fs::read(&raw_zip).unwrap());
+    fs::write(&carrier, &combined).unwrap();
+
+    let inspection = inspect_single_zip(&carrier).unwrap().unwrap();
+    assert_eq!(inspection.base_offset, prefix_len as u64);
+    assert!(inspection.should_use_zipcrypto_prefilter());
+
+    let filter = ZipCryptoPreFilter::from_inspection(&carrier, &inspection)
+        .unwrap()
+        .unwrap();
+    assert!(filter.might_match(password));
+    let false_positives = (0..5_000)
+        .filter(|index| filter.might_match(&format!("wrong-candidate-{index}")))
+        .count();
+    assert!(
+        false_positives < 25,
+        "Deflate ZipCrypto prefilter should eliminate >99.5% of wrong candidates, got {false_positives}/5000"
+    );
+
+    let tools_dir = dir.path().join("tools");
+    fs::create_dir(&tools_dir).unwrap();
+    // Deliberately non-executable zip2john proves the oversized path bypasses it.
+    fs::write(tools_dir.join("zip2john.exe"), b"must not run").unwrap();
+    let tools = RecoveryToolPaths {
+        seven_zip,
+        hashcat: dir.path().join("unused"),
+        john_tools_directory: tools_dir,
+        perl: dir.path().join("unused"),
+    };
+
+    let dictionary_path = dir.path().join("words.txt");
+    let mut dictionary = String::new();
+    for index in 0..2_000 {
+        dictionary.push_str(&format!("not-matching-candidate-{index}\n"));
+    }
+    dictionary.push_str(password);
+    dictionary.push('\n');
+    fs::write(&dictionary_path, dictionary).unwrap();
+
+    let job = RecoveryJob {
+        archive_path: carrier,
+        output_directory: dir.path().join("out"),
+        dictionary_path,
+        dictionary_count: 2_001,
+        known_password: None,
+        checkpoint: None,
+        work_directory: dir.path().join("work"),
+    };
+
+    let mut updates = Vec::new();
+    let mut verification_calls = 0usize;
+    let result = recover_and_extract(&job, &tools, &CancellationToken::default(), |update| {
+        if update
+            .timing
+            .as_ref()
+            .is_some_and(|timing| timing.operation == RecoveryOperation::Verification)
+        {
+            verification_calls += 1;
+        }
+        updates.push(update);
+    })
+    .unwrap();
+
+    assert!(result.success, "{}", result.message);
+    assert_eq!(result.password.as_deref(), Some(password));
+    assert_eq!(
+        fs::read(job.output_directory.join("大图.bin")).unwrap(),
+        payload
+    );
+    assert!(
+        !updates.iter().any(|u| u.phase == RecoveryPhase::Converting),
+        "oversized single-entry ZipCrypto must bypass zip2john"
+    );
+    assert!(
+        updates
+            .iter()
+            .any(|u| u.message.contains("ZipCrypto 快速预筛")),
+        "expected ZipCrypto prefilter stage update"
+    );
+    assert!(
+        verification_calls < 30,
+        "prefilter should avoid spawning 7-Zip per candidate; observed {verification_calls} calls"
+    );
 }
