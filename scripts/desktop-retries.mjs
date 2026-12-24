@@ -107,9 +107,13 @@ export async function verifyNativeRetries({
   await verifyOutput(resumed, await readFile(join(root, "归档内容.txt")))
   assert.equal(await count("recovery_start"), 1)
   await nav("解压")
+  await expect(page.getByRole("region", { name: "批次队列" })).toHaveAttribute(
+    "data-settled",
+    "true"
+  )
   await expect(
-    page.getByRole("button", { name: "暂无待处理任务" })
-  ).toBeDisabled()
+    page.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   await shot("cancelled-item-restarted-success")
   records.push({
     scenario: "cancelled-item-retry",

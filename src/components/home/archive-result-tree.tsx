@@ -1,18 +1,40 @@
 "use client"
+import { FileArchive, FolderOpen } from "lucide-react"
+import { useEffect, useRef } from "react"
 import type { ArchiveTreeNode } from "@/lib/recovery"
 import { Button } from "@/components/ui/button"
 import { archiveNameFromPath } from "./recovery-view-utils"
+
 export function ArchiveResultTree({
   nodes,
   onOpen,
   onRetry,
   disabled,
+  adaptive = false,
 }: {
   nodes: ArchiveTreeNode[]
   onOpen: (path: string) => void
   onRetry?: (paths: string[]) => void
   disabled: boolean
+  adaptive?: boolean
 }) {
+  const tree = useRef<HTMLDetailsElement>(null)
+  const hasNested = nodes.length > 1
+  useEffect(() => {
+    const element = tree.current
+    if (!element || !adaptive || !hasNested) return
+    // Only reset the default on a breakpoint change. Ordinary renders keep the user's choice.
+    const roomy = window.matchMedia(
+      "(min-width: 960px) and (min-height: 760px)"
+    )
+    const sync = () => {
+      element.open = roomy.matches
+    }
+    sync()
+    roomy.addEventListener("change", sync)
+    return () => roomy.removeEventListener("change", sync)
+  }, [adaptive, hasNested])
+
   if (!nodes.length) return null
   const children = new Map<string | null, ArchiveTreeNode[]>()
   for (const node of nodes)
@@ -22,10 +44,20 @@ export function ArchiveResultTree({
       <ul className="space-y-2 border-l pl-3">
         {(children.get(parent) ?? []).map((node) => (
           <li key={node.path}>
-            <div className="flex flex-wrap items-center gap-2">
+            <div className="byte-tree-row flex flex-wrap items-center gap-2">
+              {adaptive && (
+                <FileArchive
+                  aria-hidden
+                  className="size-4 shrink-0 text-muted-foreground"
+                />
+              )}
               <span
                 title={node.path}
-                className="max-w-full truncate text-sm font-medium"
+                className={
+                  adaptive
+                    ? "min-w-0 flex-1 truncate text-sm"
+                    : "max-w-full truncate text-sm font-medium"
+                }
               >
                 {archiveNameFromPath(node.path)}
               </span>
@@ -44,7 +76,9 @@ export function ArchiveResultTree({
                   size="xs"
                   variant="ghost"
                   onClick={() => onOpen(node.output!)}
+                  title={node.output}
                 >
+                  {adaptive && <FolderOpen data-icon="inline-start" />}
                   打开输出
                 </Button>
               )}
@@ -70,11 +104,17 @@ export function ArchiveResultTree({
       </ul>
     )
   return (
-    <details className="rounded-xl border p-3" open>
-      <summary className="mb-3 cursor-pointer text-sm font-medium">
+    <details
+      ref={tree}
+      className={
+        adaptive ? "byte-disclosure byte-result-tree" : "rounded-xl border p-3"
+      }
+      open={!adaptive}
+    >
+      <summary className="cursor-pointer text-sm font-medium">
         嵌套归档结果树（{nodes.length}）
       </summary>
-      <div className="max-h-80 overflow-auto">{render(null, 0)}</div>
+      <div className="mt-3 max-h-80 overflow-auto">{render(null, 0)}</div>
     </details>
   )
 }

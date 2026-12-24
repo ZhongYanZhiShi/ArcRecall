@@ -90,6 +90,7 @@ export async function verifyCheckpointRestart({
     "ArcRecall isolated native test\n"
   )
   assert.equal((await invoke("recovery_checkpoints")).length, 1)
+  await page.getByText("更多工具", { exact: true }).click()
   await expect(
     page.getByRole("button", { name: "继续密码恢复", exact: true })
   ).toBeEnabled()

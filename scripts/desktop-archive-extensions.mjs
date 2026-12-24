@@ -129,6 +129,10 @@ export async function verifyArchiveExtensions({
   await expect(page.getByText("嵌套归档结果树（2）")).toBeVisible({
     timeout: 15000,
   })
+  const outputs = page.getByRole("button", { name: "打开输出", exact: true })
+  if (!(await outputs.first().isVisible()))
+    await page.getByText("嵌套归档结果树（2）").click()
+  await expect(outputs).toHaveCount(2)
   await page.screenshot({ path: join(evidence, "archive-result-tree.png") })
   await invoke("settings_update", {
     update: {

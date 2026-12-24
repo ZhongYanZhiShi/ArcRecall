@@ -389,9 +389,10 @@ export async function verifyBatchWorkflows({
       { timeout: 60_000 }
     )
     .toEqual(["success", "success"])
+  await expect(queue).toHaveAttribute("data-settled", "true")
   await expect(
-    queue.getByRole("button", { name: "暂无待处理任务", exact: true })
-  ).toBeDisabled()
+    queue.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   assert.ok(
     !(await readFile(join(data, "recovery-queue.json"), "utf8")).includes(
       password

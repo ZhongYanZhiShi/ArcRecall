@@ -2,6 +2,7 @@ import { ArchivePreviewButton } from "./archive-preview"
 import { ArchiveDuplicates } from "./archive-duplicates"
 import { FullText } from "@/components/home/full-text"
 import {
+  CircleCheck,
   ChevronRight,
   CircleAlert,
   Cpu,
@@ -224,12 +225,62 @@ export function ExtractPageView({
     task?.completed && task.phase !== "exhausted" && task.phase !== "failed"
   )
   const PasswordContainer = collapseRestart ? "details" : "div"
+  const finished =
+    task?.completed && task.success && !hasIncompleteRecursiveScan(task)
+  const archiveStage = task?.completed ? (
+    <details className="byte-disclosure" key={`layers:${task.taskId}`}>
+      <summary>归档层级与处理状态</summary>
+      <ArchiveStage analysis={analysis} task={task} />
+    </details>
+  ) : (
+    <ArchiveStage analysis={analysis} task={task} />
+  )
+  const taskResult = task ? (
+    <RecoveryTaskResult
+      analysis={analysis}
+      rootRef={taskResultRef}
+      task={task}
+      showPassword={showRecoveredPassword}
+      passwordCopied={passwordCopied}
+      onTogglePassword={() => setShowRecoveredPassword((value) => !value)}
+      onCopyPassword={handleCopyPassword}
+      onOpenOutput={onOpenOutput}
+      onOpenDirectory={onOpenDirectory}
+      onRescan={onRescan}
+      onRetryArchives={onRetryArchives}
+      onOpenOptions={() => setOptionsOpen(true)}
+      onOpenEngineSettings={onOpenEngineSettings}
+    />
+  ) : null
+  const archiveTools = analysis && (
+    <>
+      <ArchivePreviewButton
+        key={analysis.archivePath}
+        path={analysis.archivePath}
+        password={knownPassword}
+        disabled={busy || running}
+      />
+      <ArchiveDuplicates
+        paths={[analysis.archivePath]}
+        disabled={busy || running}
+      />
+      <Button
+        variant="ghost"
+        size="sm"
+        disabled={busy || running}
+        onClick={handleRepairCopy}
+      >
+        生成正确后缀副本
+      </Button>
+    </>
+  )
 
   return (
     <WorkbenchPage
       data-workbench="extract"
       data-task-active={Boolean(task)}
       data-task-completed={Boolean(task?.completed)}
+      data-task-success={Boolean(finished)}
     >
       <WorkbenchPageContent className="overflow-y-auto pb-4">
         <div
@@ -283,16 +334,24 @@ export function ExtractPageView({
                   aria-busy={Boolean(analyzingPath)}
                   className="byte-archive-heading min-w-0 flex-1"
                 >
-                  <FullText
-                    className="byte-archive-origin"
-                    text={
-                      task?.archivePath ??
-                      analysis?.archivePath ??
-                      analyzingPath ??
-                      ""
-                    }
-                  />
+                  {!finished && (
+                    <FullText
+                      className="byte-archive-origin"
+                      text={
+                        task?.archivePath ??
+                        analysis?.archivePath ??
+                        analyzingPath ??
+                        ""
+                      }
+                    />
+                  )}
                   <h1 className="byte-lead" data-phase={task?.phase}>
+                    {finished && (
+                      <CircleCheck
+                        aria-hidden
+                        className="size-[0.9em] text-success-foreground"
+                      />
+                    )}
                     {task?.phase === "exhausted"
                       ? "需要密码"
                       : task?.success && !task.running
@@ -307,13 +366,25 @@ export function ExtractPageView({
                               ? archiveNameFromPath(task.archivePath)
                               : ""))}
                   </h1>
-                  <CardDescription className="mt-0.5 truncate text-xs leading-relaxed">
-                    {analyzingName
-                      ? "正在识别格式…"
-                      : analysis
-                        ? `${analysis.formatLabel} · ${formatFileSize(analysis.fileSize)}`
-                        : null}
-                  </CardDescription>
+                  {finished ? (
+                    <div className="mt-3 flex min-w-0 items-center gap-3 text-sm">
+                      <FullText
+                        text={pathForDisplay(task.archivePath)}
+                        label={archiveNameFromPath(task.archivePath)}
+                      />
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        识别类型：{task.archiveFormatLabel}
+                      </span>
+                    </div>
+                  ) : (
+                    <CardDescription className="mt-0.5 truncate text-xs leading-relaxed">
+                      {analyzingName
+                        ? "正在识别格式…"
+                        : analysis
+                          ? `${analysis.formatLabel} · ${formatFileSize(analysis.fileSize)}`
+                          : null}
+                    </CardDescription>
+                  )}
                 </div>
                 <div
                   hidden={running}
@@ -321,7 +392,7 @@ export function ExtractPageView({
                 >
                   <Button
                     size="sm"
-                    variant="outline"
+                    variant={finished ? "ghost" : "outline"}
                     onClick={handlePickArchive}
                     disabled={busy || running}
                   >
@@ -334,7 +405,7 @@ export function ExtractPageView({
                   </Button>
                   <Button
                     size="sm"
-                    variant="outline"
+                    variant={finished ? "ghost" : "outline"}
                     onClick={handlePickBatch}
                     disabled={busy || running}
                   >
@@ -343,37 +414,14 @@ export function ExtractPageView({
                   </Button>
                 </div>
                 <div
-                  hidden={running}
+                  hidden={running || finished}
                   className="byte-archive-help flex basis-full flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2"
                 >
                   <p className="text-xs text-muted-foreground">
                     支持多文件拖入或多行路径粘贴
                     <Kbd className="ml-1">Ctrl + V</Kbd>
                   </p>
-                  {analysis && (
-                    <ArchivePreviewButton
-                      key={analysis.archivePath}
-                      path={analysis.archivePath}
-                      password={knownPassword}
-                      disabled={busy || running}
-                    />
-                  )}
-                  {analysis ? (
-                    <ArchiveDuplicates
-                      paths={[analysis.archivePath]}
-                      disabled={busy || running}
-                    />
-                  ) : null}
-                  {analysis ? (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      disabled={busy || running}
-                      onClick={handleRepairCopy}
-                    >
-                      生成正确后缀副本
-                    </Button>
-                  ) : null}
+                  {!finished && archiveTools}
                 </div>
               </>
             ) : (
@@ -422,17 +470,10 @@ export function ExtractPageView({
               </>
             )}
           </Card>
-          {workflowTools && (
+          {!finished && workflowTools && (
             <div className="flex shrink-0 flex-wrap gap-2">{workflowTools}</div>
           )}
-          {task?.completed ? (
-            <details className="byte-disclosure" key={`layers:${task.taskId}`}>
-              <summary>归档层级与处理状态</summary>
-              <ArchiveStage analysis={analysis} task={task} />
-            </details>
-          ) : (
-            <ArchiveStage analysis={analysis} task={task} />
-          )}
+          {!finished && archiveStage}
         </div>
 
         {repairedCopyPath ? (
@@ -733,24 +774,7 @@ export function ExtractPageView({
               </div>
             </PasswordContainer>
 
-            {task ? (
-              <RecoveryTaskResult
-                rootRef={taskResultRef}
-                task={task}
-                showPassword={showRecoveredPassword}
-                passwordCopied={passwordCopied}
-                onTogglePassword={() =>
-                  setShowRecoveredPassword((value) => !value)
-                }
-                onCopyPassword={handleCopyPassword}
-                onOpenOutput={onOpenOutput}
-                onOpenDirectory={onOpenDirectory}
-                onRescan={onRescan}
-                onRetryArchives={onRetryArchives}
-                onOpenOptions={() => setOptionsOpen(true)}
-                onOpenEngineSettings={onOpenEngineSettings}
-              />
-            ) : null}
+            {taskResult}
           </section>
         ) : null}
 
@@ -784,24 +808,23 @@ export function ExtractPageView({
                 ) : null}
               </AlertDescription>
             </Alert>
-            <RecoveryTaskResult
-              rootRef={taskResultRef}
-              task={task}
-              showPassword={showRecoveredPassword}
-              passwordCopied={passwordCopied}
-              onTogglePassword={() =>
-                setShowRecoveredPassword((value) => !value)
-              }
-              onCopyPassword={handleCopyPassword}
-              onOpenOutput={onOpenOutput}
-              onOpenDirectory={onOpenDirectory}
-              onRescan={onRescan}
-              onRetryArchives={onRetryArchives}
-              onOpenOptions={() => setOptionsOpen(true)}
-              onOpenEngineSettings={onOpenEngineSettings}
-            />
+            {taskResult}
           </section>
         ) : null}
+
+        {finished && (
+          <>
+            {!task.archiveTree?.length && archiveStage}
+            <details className="byte-disclosure" key={`tools:${task.taskId}`}>
+              <summary>更多工具</summary>
+              <div className="flex flex-wrap items-center gap-2 py-2">
+                {workflowTools}
+                {diagnostics}
+                {archiveTools}
+              </div>
+            </details>
+          </>
+        )}
 
         <button
           type="button"
@@ -852,7 +875,7 @@ export function ExtractPageView({
 
         {queueContent}
 
-        {diagnostics && <div className="mt-3">{diagnostics}</div>}
+        {!finished && diagnostics && <div className="mt-3">{diagnostics}</div>}
         {error ? (
           <Alert variant="destructive" className="mt-2 shrink-0">
             <CircleAlert />

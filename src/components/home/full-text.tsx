@@ -10,10 +10,12 @@ import { cn } from "@/lib/utils"
 /** Keep the full value available when a compact label is ellipsized. */
 export function FullText({
   text,
+  label = text,
   className,
   focusable = true,
 }: {
   text: string
+  label?: string
   className?: string
   focusable?: boolean
 }) {
@@ -24,7 +26,7 @@ export function FullText({
         className={cn("block max-w-full min-w-0 truncate", className)}
         data-full-text={text}
       >
-        {text}
+        {label}
       </TooltipTrigger>
       <TooltipContent className="full-text-tooltip">
         <span className="min-w-0 wrap-anywhere whitespace-pre-wrap">

@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { FolderOpen, X } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -11,6 +12,8 @@ import { BatchIntegrityCheck } from "@/components/home/batch-integrity-check"
 import { ArchiveDuplicates } from "@/components/home/archive-duplicates"
 import {
   archiveNameFromPath,
+  formatCompactElapsed,
+  formatCount,
   hasIncompleteRecursiveScan,
 } from "@/components/home/recovery-view-utils"
 import { archivePathKey, type QueueSnapshot } from "@/lib/recovery-queue"
@@ -27,6 +30,7 @@ const LABELS = {
 
 export function RecoveryQueuePanel({
   queue,
+  viewedTaskId,
   disabled,
   onStart,
   onView,
@@ -35,6 +39,7 @@ export function RecoveryQueuePanel({
   onPasswordChange,
 }: {
   queue: QueueSnapshot
+  viewedTaskId?: string
   disabled: boolean
   onStart: () => void
   onView: (id: number) => void
@@ -46,6 +51,36 @@ export function RecoveryQueuePanel({
   const [presetBusy, setPresetBusy] = React.useState(false)
   const [integrityBusy, setIntegrityBusy] = React.useState(false)
   const [duplicatesBusy, setDuplicatesBusy] = React.useState(false)
+  const listRef = React.useRef<HTMLOListElement>(null)
+  const settled =
+    queue.items.length > 0 &&
+    !queue.running &&
+    queue.items.every((item) => item.state === "success")
+
+  React.useLayoutEffect(() => {
+    const list = listRef.current
+    if (!settled || !list) return
+    // Keep the active row visible without moving the surrounding workbench.
+    const reveal = (row: Element | null) => {
+      if (!row) return
+      const bounds = list.getBoundingClientRect()
+      const { top, bottom } = row.getBoundingClientRect()
+      if (top < bounds.top) list.scrollTop += top - bounds.top
+      else if (bottom > bounds.bottom) list.scrollTop += bottom - bounds.bottom
+    }
+    const current = list.querySelector('[aria-current="true"]')
+    reveal(current)
+    let height = list.clientHeight
+    const observer = new ResizeObserver(() => {
+      if (list.clientHeight < height) {
+        reveal(list.querySelector("li:focus-within") ?? current)
+      }
+      height = list.clientHeight
+    })
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [settled, viewedTaskId])
+
   if (queue.items.length === 0) return null
   const waiting = queue.items.filter(
     (item) => item.state === "waiting" && !item.blockedReason
@@ -72,6 +107,7 @@ export function RecoveryQueuePanel({
   return (
     <section
       aria-label="批次队列"
+      data-settled={settled}
       className="mt-3 shrink-0 rounded-2xl border bg-card p-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -129,22 +165,26 @@ export function RecoveryQueuePanel({
               >
                 清空队列
               </Button>
-              <Button
-                size="xs"
-                disabled={editingDisabled || pending === 0}
-                onClick={onStart}
-              >
-                {pending > 0
-                  ? `${queue.paused ? "继续处理" : "按顺序处理"} ${pending} 项`
-                  : "暂无待处理任务"}
-              </Button>
+              {!settled && (
+                <Button
+                  size="xs"
+                  disabled={editingDisabled || pending === 0}
+                  onClick={onStart}
+                >
+                  {pending > 0
+                    ? `${queue.paused ? "继续处理" : "按顺序处理"} ${pending} 项`
+                    : "暂无待处理任务"}
+                </Button>
+              )}
             </>
           )}
         </div>
       </div>
-      <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-        新任务按当前选项逐项处理，重试项保留原选项；失败后继续，停止会保留等待项。未启用任务记忆时，退出应用后队列清空。
-      </p>
+      {!settled && (
+        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+          新任务按当前选项逐项处理，重试项保留原选项；失败后继续，停止会保留等待项。未启用任务记忆时，退出应用后队列清空。
+        </p>
+      )}
       {queue.pauseRequested || queue.paused ? (
         <p role="status" className="mt-2 text-xs text-primary">
           {queue.pauseRequested
@@ -152,102 +192,127 @@ export function RecoveryQueuePanel({
             : "队列已暂停，可调整等待项后继续处理。"}
         </p>
       ) : null}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={editingDisabled || !pending}
-          onClick={() => setSelected(new Set(waiting.map((item) => item.id)))}
-        >
-          选择等待项
-        </Button>
-        <Button
-          size="xs"
-          variant="ghost"
-          disabled={editingDisabled || !selectedIds.length}
-          onClick={() => setSelected(new Set())}
-        >
-          清除选择
-        </Button>
-        <Button
-          size="xs"
-          variant="outline"
-          disabled={editingDisabled || !selectedIds.length}
-          onClick={() => {
-            recoveryQueue.removeMany(selectedIds)
-            setSelected(new Set())
-          }}
-        >
-          移除所选 {selectedIds.length} 项
-        </Button>
-        <QueuePresetApply
-          ids={selectedWaitingIds}
-          disabled={
-            disabled || queue.running || integrityBusy || duplicatesBusy
-          }
-          onBusyChange={setPresetBusy}
-        />
-        <BatchIntegrityCheck
-          paths={queue.items
-            .filter((item) => selected.has(item.id))
-            .map((item) => item.path)}
-          disabled={disabled || queue.running || presetBusy || duplicatesBusy}
-          onBusyChange={setIntegrityBusy}
-          onSelectPassed={(paths) =>
-            setSelected(
-              new Set(
-                queue.items
-                  .filter((item) =>
-                    paths.some(
-                      (path) =>
-                        archivePathKey(path) === archivePathKey(item.path)
+      {(!settled || selectedIds.length > 0 || integrityBusy) && (
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          {!settled && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={editingDisabled || !pending}
+              onClick={() =>
+                setSelected(new Set(waiting.map((item) => item.id)))
+              }
+            >
+              选择等待项
+            </Button>
+          )}
+          <Button
+            size="xs"
+            variant="ghost"
+            disabled={editingDisabled || !selectedIds.length}
+            onClick={() => setSelected(new Set())}
+          >
+            清除选择
+          </Button>
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={editingDisabled || !selectedIds.length}
+            onClick={() => {
+              recoveryQueue.removeMany(selectedIds)
+              setSelected(new Set())
+            }}
+          >
+            移除所选 {selectedIds.length} 项
+          </Button>
+          {!settled && (
+            <QueuePresetApply
+              ids={selectedWaitingIds}
+              disabled={
+                disabled || queue.running || integrityBusy || duplicatesBusy
+              }
+              onBusyChange={setPresetBusy}
+            />
+          )}
+          <BatchIntegrityCheck
+            paths={queue.items
+              .filter((item) => selected.has(item.id))
+              .map((item) => item.path)}
+            disabled={disabled || queue.running || presetBusy || duplicatesBusy}
+            onBusyChange={setIntegrityBusy}
+            onSelectPassed={(paths) =>
+              setSelected(
+                new Set(
+                  queue.items
+                    .filter((item) =>
+                      paths.some(
+                        (path) =>
+                          archivePathKey(path) === archivePathKey(item.path)
+                      )
                     )
-                  )
-                  .map((item) => item.id)
-              )
-            )
-          }
-        />
-        <ArchiveDuplicates
-          paths={waiting
-            .filter((item) => selected.has(item.id))
-            .map((item) => item.path)}
-          disabled={disabled || queue.running || presetBusy || integrityBusy}
-          onBusyChange={setDuplicatesBusy}
-          onRemove={(path) =>
-            recoveryQueue.removeMany(
-              waiting
-                .filter(
-                  (item) => archivePathKey(item.path) === archivePathKey(path)
+                    .map((item) => item.id)
                 )
-                .map((item) => item.id)
-            )
-          }
-        />
-      </div>
-      <div className="mt-3 grid items-center gap-2 sm:grid-cols-[auto_1fr]">
-        <Label htmlFor="batch-known-password" className="text-xs">
-          本批次优先密码（可选）
-        </Label>
-        <Input
-          id="batch-known-password"
-          type="password"
-          autoComplete="off"
-          value={knownPassword}
-          onChange={(event) => onPasswordChange(event.target.value)}
-          disabled={editingDisabled}
-          placeholder="留空使用历史密码和字典"
-        />
-      </div>
+              )
+            }
+          />
+          {!settled && (
+            <ArchiveDuplicates
+              paths={waiting
+                .filter((item) => selected.has(item.id))
+                .map((item) => item.path)}
+              disabled={
+                disabled || queue.running || presetBusy || integrityBusy
+              }
+              onBusyChange={setDuplicatesBusy}
+              onRemove={(path) =>
+                recoveryQueue.removeMany(
+                  waiting
+                    .filter(
+                      (item) =>
+                        archivePathKey(item.path) === archivePathKey(path)
+                    )
+                    .map((item) => item.id)
+                )
+              }
+            />
+          )}
+        </div>
+      )}
+      {!settled && (
+        <div className="mt-3 grid items-center gap-2 sm:grid-cols-[auto_1fr]">
+          <Label htmlFor="batch-known-password" className="text-xs">
+            本批次优先密码（可选）
+          </Label>
+          <Input
+            id="batch-known-password"
+            type="password"
+            autoComplete="off"
+            value={knownPassword}
+            onChange={(event) => onPasswordChange(event.target.value)}
+            disabled={editingDisabled}
+            placeholder="留空使用历史密码和字典"
+          />
+        </div>
+      )}
       {queue.error ? (
         <p role="alert" className="mt-2 text-xs text-destructive">
           {queue.error}
         </p>
       ) : null}
-      <ol className="mt-2 max-h-52 space-y-1 overflow-y-auto p-1">
+      <ol
+        ref={listRef}
+        aria-label="批次任务"
+        tabIndex={0}
+        className="mt-2 max-h-52 space-y-1 overflow-y-auto p-1"
+      >
         {queue.items.map((item) => (
           <li
             key={item.id}
+            aria-current={
+              settled && item.task && item.task.taskId === viewedTaskId
+                ? "true"
+                : undefined
+            }
             className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg bg-muted/30 p-2 text-xs"
           >
             <Checkbox
@@ -264,10 +329,30 @@ export function RecoveryQueuePanel({
               }
             />
             <div className="min-w-0 flex-1 basis-32">
-              <p className="truncate" title={item.path}>
-                {archiveNameFromPath(item.path)}
-              </p>
-              {item.options?.computeMode ? (
+              {settled && item.task ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="byte-queue-file max-w-full justify-start px-1"
+                  title={item.path}
+                  aria-label={`查看详情 ${archiveNameFromPath(item.path)}`}
+                  onClick={() => onView(item.id)}
+                >
+                  <span className="max-w-full truncate">
+                    {archiveNameFromPath(item.path)}
+                  </span>
+                  <span className="byte-queue-stats hidden max-w-full truncate text-xs font-normal text-muted-foreground tabular-nums">
+                    {item.task.recursiveEnabled &&
+                      `检查 ${formatCount(item.task.scannedFileCount)} 个文件 · `}
+                    {formatCompactElapsed(item.task.elapsedMs)}
+                  </span>
+                </Button>
+              ) : (
+                <p className="truncate" title={item.path}>
+                  {archiveNameFromPath(item.path)}
+                </p>
+              )}
+              {!settled && item.options?.computeMode ? (
                 <p className="mt-1 text-muted-foreground">
                   {item.options.computeMode === "cpuOnly"
                     ? "仅 CPU"
@@ -310,18 +395,24 @@ export function RecoveryQueuePanel({
                   : "部分完成"
                 : LABELS[item.state]}
             </Badge>
-            {item.task ? (
+            {!settled && item.task ? (
               <Button size="xs" variant="ghost" onClick={() => onView(item.id)}>
                 详情
               </Button>
             ) : null}
             {item.task?.rootExtractionCompleted ? (
               <Button
-                size="xs"
+                size={settled ? "icon-sm" : "xs"}
                 variant="ghost"
+                title="打开输出目录"
+                aria-label={
+                  settled
+                    ? `打开输出目录 ${archiveNameFromPath(item.path)}`
+                    : undefined
+                }
                 onClick={() => onOpenOutput(item.task!.outputDirectory)}
               >
-                打开输出目录
+                {settled ? <FolderOpen /> : "打开输出目录"}
               </Button>
             ) : null}
             {!queue.running ? (
@@ -351,13 +442,14 @@ export function RecoveryQueuePanel({
                   </>
                 ) : null}
                 <Button
-                  size="xs"
+                  size={settled ? "icon-sm" : "xs"}
                   variant="ghost"
                   disabled={editingDisabled}
+                  title="移除"
                   aria-label={`移除 ${archiveNameFromPath(item.path)}`}
                   onClick={() => recoveryQueue.remove(item.id)}
                 >
-                  移除
+                  {settled ? <X /> : "移除"}
                 </Button>
               </>
             ) : null}

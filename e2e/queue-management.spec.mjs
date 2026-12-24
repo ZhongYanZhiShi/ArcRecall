@@ -1,11 +1,11 @@
 import { test, expect } from "@playwright/test"
 
-async function setup(page) {
-  await page.addInitScript(() => {
+async function setup(page, names = ["第一.zip", "第二.zip", "第三.zip"]) {
+  await page.addInitScript((names) => {
     window.queueCalls = []
     window.queueSaves = []
     window.queueFinishTasks = false
-    const items = ["第一.zip", "第二.zip", "第三.zip"].map((name, index) => ({
+    const items = names.map((name, index) => ({
       id: index + 1,
       path: `C:/资料/${name}`,
       state: "waiting",
@@ -51,6 +51,35 @@ async function setup(page) {
       depthLimitReached: false,
       countLimitReached: false,
       events: [],
+      ...(window.nestedResult && !running
+        ? {
+            elapsedMs: 2400,
+            recoveredPassword: "test-only",
+            recursiveEnabled: true,
+            scannedFileCount: 4,
+            extractedNestedArchiveCount: 1,
+            nestedArchiveCount: 1,
+            contentDirectories: [`${request.outputDirectory}/内容`],
+            completedArchivePaths: [
+              request.archivePath,
+              `${request.outputDirectory}/内层.7z`,
+            ],
+            archiveTree: [
+              {
+                path: request.archivePath,
+                parent: null,
+                output: request.outputDirectory,
+                state: "success",
+              },
+              {
+                path: `${request.outputDirectory}/内层.7z`,
+                parent: request.archivePath,
+                output: `${request.outputDirectory}/内容`,
+                state: "success",
+              },
+            ],
+          }
+        : {}),
     })
     let currentRequest
     window.__TAURI_INTERNALS__ = {
@@ -62,6 +91,7 @@ async function setup(page) {
       unregisterCallback: () => {},
       async invoke(command, args) {
         window.queueCalls.push({ command, args })
+        if (command === "desktop_launch_list") return []
         if (command === "app_update_status" || command === "app_update_check")
           return {
             currentVersion: "0.2.0",
@@ -117,12 +147,247 @@ async function setup(page) {
         return null
       },
     }
-  })
+  }, names)
   await page.goto("/")
   const panel = page.getByRole("region", { name: "批次队列", exact: true })
-  await expect(panel.getByText("批次队列 · 3 项")).toBeVisible()
+  await expect(panel.getByText(`批次队列 · ${names.length} 项`)).toBeVisible()
   return panel
 }
+
+test("最小窗口放大至 150% 后，四项队列、输出和选项无需滚动即可操作", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 640, height: 426 })
+  const names = [
+    "设计资料 01.zip",
+    "项目文档 02.zip",
+    "参考素材 03.zip",
+    "[测试分组] 中文目录 归档资料 04.zip",
+  ]
+  const panel = await setup(page, names)
+  await page.evaluate(() => {
+    window.queueFinishTasks = true
+    window.nestedResult = true
+  })
+  await panel.getByRole("button", { name: "按顺序处理 4 项" }).click()
+  await expect(panel).toHaveAttribute("data-settled", "true")
+  const content = page.locator(
+    '[data-workbench="extract"] [data-slot="workbench-page-content"]'
+  )
+  const expectFits = async () => {
+    for (const region of [content, panel.locator("ol")]) {
+      expect(
+        await region.evaluate((el) =>
+          Math.max(
+            el.scrollHeight - el.clientHeight,
+            el.scrollWidth - el.clientWidth
+          )
+        )
+      ).toBeLessThanOrEqual(1)
+    }
+    for (const name of [
+      "打开解压文件夹",
+      "打开内层内容目录",
+      "显示恢复密码",
+      "打开解压选项",
+    ]) {
+      await expect(
+        page.getByRole("button", { name, exact: true })
+      ).toBeInViewport({ ratio: 1 })
+    }
+    await expect(panel.getByRole("listitem").last()).toBeInViewport({
+      ratio: 1,
+    })
+  }
+  await expectFits()
+  await panel.getByRole("button", { name: `查看详情 ${names[0]}` }).click()
+  await expect(panel.locator('[aria-current="true"]')).toContainText(names[0])
+  await panel.getByRole("checkbox").last().click()
+  await expect(
+    panel.getByRole("button", { name: "移除所选 1 项" })
+  ).toBeInViewport({ ratio: 1 })
+  await expectFits()
+  await page.screenshot({ path: test.info().outputPath("compact-result.png") })
+})
+
+test("最小窗口的五项队列只在展开批量操作后滚动，勾选的末项保持可见", async ({
+  page,
+}) => {
+  // Browser previews omit the desktop window's 32px title bar.
+  await page.setViewportSize({ width: 640, height: 426 - 32 })
+  const names = Array.from({ length: 5 }, (_, i) => `归档 ${i + 1}.zip`)
+  const panel = await setup(page, names)
+  await page.evaluate(() => {
+    window.queueFinishTasks = true
+    window.nestedResult = true
+  })
+  await panel.getByRole("button", { name: "按顺序处理 5 项" }).click()
+  await expect(panel).toHaveAttribute("data-settled", "true")
+  const list = panel.getByRole("list", { name: "批次任务" })
+  const rows = list.getByRole("listitem")
+  await expect(rows.first()).toBeInViewport({ ratio: 1 })
+  await expect(rows.last()).toBeInViewport({ ratio: 1 })
+  await rows
+    .first()
+    .getByRole("button", { name: /查看详情/ })
+    .click()
+  await rows.last().getByRole("checkbox").click()
+  await expect
+    .poll(() => list.evaluate((el) => el.scrollTop))
+    .toBeGreaterThan(0)
+  await expect(rows.last()).toBeInViewport({ ratio: 0.99 })
+  await expect(
+    page.getByRole("button", { name: "打开解压选项" })
+  ).toBeInViewport({ ratio: 1 })
+  await panel.getByRole("button", { name: "清除选择" }).click()
+  await expect(rows.first()).toBeInViewport({ ratio: 1 })
+  await expect(rows.last()).toBeInViewport({ ratio: 1 })
+})
+
+for (const viewport of [
+  { width: 640, height: 426 },
+  { width: 854, height: 640 },
+  { width: 1280, height: 800 },
+]) {
+  test(`长队列滚动和批量选择时结果与底栏保持原位（${viewport.width}）`, async ({
+    page,
+  }) => {
+    await page.setViewportSize(viewport)
+    const names = Array.from({ length: 12 }, (_, i) => `资料 ${i + 1}.zip`)
+    const panel = await setup(page, names)
+    await page.evaluate(() => {
+      window.queueFinishTasks = true
+      window.nestedResult = true
+    })
+    await panel.getByRole("button", { name: "按顺序处理 12 项" }).click()
+    await expect(panel).toHaveAttribute("data-settled", "true")
+    const list = panel.getByRole("list", { name: "批次任务" })
+    const rows = list.getByRole("listitem")
+    const positions = () =>
+      page.evaluate(() => {
+        const content = document.querySelector(
+          '[data-workbench="extract"] [data-slot="workbench-page-content"]'
+        )
+        return {
+          top: content.scrollTop,
+          overflow: content.scrollHeight - content.clientHeight,
+          controls: [
+            ".byte-result-actions",
+            '[aria-label="批次队列"]',
+            '[aria-label="打开解压选项"]',
+          ].map(
+            (selector) =>
+              content.querySelector(selector).getBoundingClientRect().top
+          ),
+        }
+      })
+    // The scroll offset rounds to device pixels at the end of the list.
+    await expect(rows.last()).toBeInViewport({ ratio: 0.99 })
+    const initial = await positions()
+    expect(initial.top).toBe(0)
+    expect(initial.overflow).toBeLessThanOrEqual(1)
+    await list.getByRole("checkbox").last().click()
+    const clear = panel.getByRole("button", { name: "清除选择" })
+    await expect(clear).toBeInViewport({ ratio: 1 })
+    await expect(rows.last()).toBeInViewport({ ratio: 0.99 })
+    await list.hover()
+    await page.mouse.wheel(0, -2000)
+    await expect(rows.first()).toBeInViewport({ ratio: 1 })
+    await expect(rows.last()).not.toBeInViewport()
+    await rows
+      .first()
+      .getByRole("button", { name: /查看详情/ })
+      .click()
+    await expect(rows.first()).toHaveAttribute("aria-current", "true")
+    await list.hover()
+    await page.mouse.wheel(0, 2000)
+    await expect(rows.last()).toBeInViewport({ ratio: 0.99 })
+    await expect(clear).toBeInViewport({ ratio: 1 })
+    expect(await positions()).toEqual(initial)
+    await clear.click()
+    expect(await positions()).toEqual(initial)
+    if (viewport.width === 1280) {
+      await rows
+        .last()
+        .getByRole("button", { name: /查看详情/ })
+        .click()
+      await page.setViewportSize({ width: 960, height: 640 })
+      await page.setViewportSize({ width: 640, height: 426 })
+      await expect(rows.last()).toBeInViewport({ ratio: 0.99 })
+    }
+  })
+}
+
+test("批次完成后优先展示输出，可切换结果、展开归档和管理所选项", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 })
+  const panel = await setup(page)
+  await page.evaluate(() => {
+    window.queueFinishTasks = true
+    window.nestedResult = true
+  })
+  await panel.getByRole("button", { name: "按顺序处理 3 项" }).click()
+  await expect(panel).toHaveAttribute("data-settled", "true")
+  await expect(
+    page.getByRole("heading", { name: "解压完成", exact: true })
+  ).toBeVisible()
+  await expect(panel.getByLabel("本批次优先密码（可选）")).toBeHidden()
+  await expect(panel.getByText("移除所选 0 项")).toBeHidden()
+  const open = page.getByRole("button", { name: "打开解压文件夹", exact: true })
+  await expect(open).toBeInViewport({ ratio: 1 })
+  const tree = page.getByText("嵌套归档结果树（2）")
+  await expect(tree).toBeVisible()
+  const nested = page.getByText("内层.7z", { exact: true })
+  await expect(nested).toBeVisible()
+  const options = page.getByRole("button", { name: "打开解压选项" })
+  await expect(options).toBeInViewport({ ratio: 1 })
+  const footer = await options.boundingBox()
+  expect(800 - footer.y - footer.height).toBeLessThanOrEqual(24)
+  await tree.click()
+  await expect(nested).toBeHidden()
+  await panel.getByRole("button", { name: "查看详情 第二.zip" }).click()
+  await expect(panel.locator('[aria-current="true"]')).toContainText("第二.zip")
+  await expect(open).toHaveAttribute("title", "C:/资料/第二")
+  await expect(nested).toBeVisible()
+  await page.mouse.move(0, 0)
+  await expect(page.getByText(/TypeError/)).toHaveCount(0)
+  await page.screenshot({ path: test.info().outputPath("batch-result.png") })
+  for (const width of [960, 1024]) {
+    await page.setViewportSize({ width, height: 640 })
+    await expect(nested).toBeHidden()
+    await expect(panel).toBeInViewport({ ratio: 1 })
+    await expect(open).toBeInViewport({ ratio: 1 })
+  }
+  await page.setViewportSize({ width: 1280, height: 760 })
+  await expect(nested).toBeVisible()
+  await page.screenshot({ path: test.info().outputPath("batch-tree.png") })
+  await page.getByText("更多工具", { exact: true }).click()
+  await expect(page.getByRole("button", { name: "扫描文件夹" })).toBeVisible()
+  await panel.getByRole("button", { name: "查看详情 第一.zip" }).click()
+  await expect(nested).toBeVisible()
+  await page.getByRole("button", { name: /详细过程/ }).click()
+  await expect(page.getByLabel("已识别归档层级")).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(page.getByRole("dialog")).toBeHidden()
+  await page.getByRole("button", { name: "切换到浅色", exact: true }).click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(nested).toBeHidden()
+  const content = page.locator(
+    '[data-workbench="extract"] [data-slot="workbench-page-content"]'
+  )
+  await expect(open).toBeInViewport({ ratio: 1 })
+  expect(await content.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true
+  )
+  await page.screenshot({ path: test.info().outputPath("narrow-result.png") })
+  await panel.getByRole("checkbox", { name: "选择队列项 第一.zip" }).click()
+  await expect(
+    panel.getByRole("button", { name: "批量检查完整性" })
+  ).toBeEnabled()
+  await panel.getByRole("button", { name: "移除所选 1 项" }).click()
+  await expect(panel.getByRole("listitem")).toHaveCount(2)
+})
 
 test("队列等待项可调序、应用预设和批量移除，修改按新顺序写入任务记忆", async ({
   page,
@@ -225,9 +490,10 @@ test("安排暂停会等待当前项成功并保留后续等待项，继续处�
   await panel
     .getByRole("button", { name: "继续处理 2 项", exact: true })
     .click()
+  await expect(panel).toHaveAttribute("data-settled", "true")
   await expect(
-    panel.getByRole("button", { name: "暂无待处理任务", exact: true })
-  ).toBeVisible()
+    panel.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   expect(
     await page.evaluate(() =>
       window.queueCalls
@@ -293,9 +559,10 @@ test("隐藏解压页期间队列继续更新，返回后订阅显示完成状�
     )
     .toBe(3)
   await nav.getByRole("button", { name: "解压", exact: true }).click()
+  await expect(panel).toHaveAttribute("data-settled", "true")
   await expect(
-    panel.getByRole("button", { name: "暂无待处理任务", exact: true })
-  ).toBeVisible()
+    panel.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   for (let index = 0; index < 3; index++)
     await expect(panel.locator("ol > li").nth(index)).toContainText("已完成")
   expect(

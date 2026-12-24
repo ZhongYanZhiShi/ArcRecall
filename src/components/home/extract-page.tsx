@@ -822,6 +822,7 @@ export function ExtractPage({
         <>
           <RecoveryQueuePanel
             queue={queue}
+            viewedTaskId={task?.taskId}
             knownPassword={knownPassword}
             onPasswordChange={setKnownPassword}
             disabled={busy || !journal.ready || (running && !queue.running)}

@@ -37,13 +37,19 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
-import type { RecoveryTaskEvent, RecoveryTaskStatus } from "@/lib/recovery"
+import { ArchiveStage } from "@/components/redesign/archive-stage"
+import type {
+  ArchiveAnalysis,
+  RecoveryTaskEvent,
+  RecoveryTaskStatus,
+} from "@/lib/recovery"
 import { cn } from "@/lib/utils"
 import { ArchiveResultTree } from "./archive-result-tree"
 import { RecoveryReportExport } from "@/components/home/recovery-report-export"
 
 export function RecoveryTaskResult({
   rootRef,
+  analysis,
   task,
   showPassword,
   passwordCopied,
@@ -56,6 +62,7 @@ export function RecoveryTaskResult({
   onOpenOptions,
   onOpenEngineSettings,
 }: {
+  analysis?: ArchiveAnalysis | null
   rootRef?: React.Ref<HTMLDivElement>
   task: RecoveryTaskStatus
   showPassword: boolean
@@ -99,6 +106,106 @@ export function RecoveryTaskResult({
   const recoveryHint = taskRecoveryHint(task)
   const archiveContainerFailure = isArchiveContainerFailure(task)
 
+  const finished = task.completed && task.success && !incompleteScan
+  const tree = (
+    <ArchiveResultTree
+      key={task.taskId}
+      adaptive={finished}
+      nodes={task.archiveTree ?? []}
+      onOpen={onOpenDirectory}
+      onRetry={onRetryArchives}
+      disabled={task.running}
+    />
+  )
+  const outputActions = (
+    <>
+      {task.completed && skippedDirectories.length > 0 && onRescan ? (
+        <Button size="sm" onClick={onRescan}>
+          继续扫描剩余目录
+        </Button>
+      ) : null}
+      {task.success || task.rootExtractionCompleted ? (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            variant={incompleteScan ? "outline" : "default"}
+            size={finished ? "default" : "sm"}
+            className="shrink-0"
+            onClick={onOpenOutput}
+            title={pathForDisplay(task.outputDirectory)}
+          >
+            <PackageOpen data-icon="inline-start" />
+            打开解压文件夹
+          </Button>
+          {!task.running &&
+          task.contentDirectories?.length === 1 &&
+          task.contentDirectories[0] !== task.outputDirectory ? (
+            <Button
+              size={finished ? "default" : "sm"}
+              variant="outline"
+              title={pathForDisplay(task.contentDirectories[0])}
+              onClick={() => onOpenDirectory(task.contentDirectories![0])}
+            >
+              打开内层内容目录
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {task.recoveredPassword != null ? (
+        <div className="byte-result-password flex max-w-full min-w-0 items-center gap-1">
+          {finished && (
+            <span className="mr-1 shrink-0 text-xs text-muted-foreground">
+              恢复密码
+            </span>
+          )}
+          <code className="max-w-full truncate rounded bg-muted px-2 py-1 text-xs">
+            {showPassword ? task.recoveredPassword : "••••••••"}
+          </code>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            onClick={onTogglePassword}
+            aria-label={showPassword ? "隐藏恢复密码" : "显示恢复密码"}
+          >
+            {showPassword ? (
+              <EyeOff className="size-3.5" />
+            ) : (
+              <Eye className="size-3.5" />
+            )}
+          </Button>
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            onClick={onCopyPassword}
+            aria-label={passwordCopied ? "恢复密码已复制" : "复制恢复密码"}
+          >
+            {passwordCopied ? (
+              <Check className="size-3.5 text-success-foreground" />
+            ) : (
+              <Copy className="size-3.5" />
+            )}
+          </Button>
+        </div>
+      ) : null}
+    </>
+  )
+  const processDetails = (
+    <RecoveryProcessDetails
+      compact={finished}
+      analysis={analysis}
+      key={`details:${task.taskId}`}
+      task={task}
+      onOpenDirectory={onOpenDirectory}
+      onRetryArchives={onRetryArchives}
+    />
+  )
+  const report = task.completed ? (
+    <RecoveryReportExport
+      key={`report:${task.taskId}`}
+      task={task}
+      onOpenDirectory={onOpenDirectory}
+    />
+  ) : null
+
   return (
     <div
       ref={rootRef}
@@ -127,13 +234,9 @@ export function RecoveryTaskResult({
           className="[&_[data-slot=progress-indicator]]:progress-live [&_[data-slot=progress-track]]:h-0.5 [&_[data-slot=progress-track]]:rounded-none"
         />
       ) : null}
+      {finished && <div className="byte-result-actions">{outputActions}</div>}
       <div className="byte-result-body flex flex-col gap-3 p-4">
-        <ArchiveResultTree
-          nodes={task.archiveTree ?? []}
-          onOpen={onOpenDirectory}
-          onRetry={onRetryArchives}
-          disabled={task.running}
-        />
+        {!finished && tree}
         {task.completed && task.phase !== "exhausted" ? (
           <dl className="byte-result-metrics" aria-label="本次任务统计">
             <div>
@@ -155,31 +258,31 @@ export function RecoveryTaskResult({
           </dl>
         ) : null}
         <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            {task.running ? (
-              <Spinner />
-            ) : task.success && !incompleteScan ? (
-              <Check className="animate-success-pop motion-safe-only size-4 shrink-0 text-success-foreground" />
-            ) : (
-              <CircleAlert
-                className={cn(
-                  "size-4 shrink-0",
-                  task.phase === "failed"
-                    ? "text-destructive"
-                    : "text-warning-foreground"
-                )}
-              />
-            )}
-            <p className="byte-result-phase text-sm font-semibold">
-              {activePhaseLabel}
-            </p>
-            <Badge variant="outline" className="font-normal">
-              识别类型：
-              {task.running && task.phase !== "recursive"
-                ? (task.currentArchiveFormatLabel ?? task.archiveFormatLabel)
-                : task.archiveFormatLabel}
-            </Badge>
-          </div>
+          {!finished && (
+            <div className="flex flex-wrap items-center gap-2">
+              {task.running ? (
+                <Spinner />
+              ) : (
+                <CircleAlert
+                  className={cn(
+                    "size-4 shrink-0",
+                    task.phase === "failed"
+                      ? "text-destructive"
+                      : "text-warning-foreground"
+                  )}
+                />
+              )}
+              <p className="byte-result-phase text-sm font-semibold">
+                {activePhaseLabel}
+              </p>
+              <Badge variant="outline" className="font-normal">
+                识别类型：
+                {task.running && task.phase !== "recursive"
+                  ? (task.currentArchiveFormatLabel ?? task.archiveFormatLabel)
+                  : task.archiveFormatLabel}
+              </Badge>
+            </div>
+          )}
           {!task.success ? (
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {task.message}
@@ -205,12 +308,12 @@ export function RecoveryTaskResult({
           (!task.completed && task.elapsedMs > 0 && !hasRecursiveProgress) ? (
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
               {hasCandidateProgress
-                ? `已尝试 ${formatCount(task.attemptedCount)} / ${formatCount(task.candidateCount)} 条候选 · `
+                ? `已尝试 ${formatCount(task.attemptedCount)} / ${formatCount(task.candidateCount)} 条候选${finished ? "" : " · "}`
                 : ""}
-              用时 {elapsedLabel}
+              {!finished && <>用时 {elapsedLabel}</>}
             </p>
           ) : null}
-          {hasRecursiveProgress ? (
+          {hasRecursiveProgress && !finished ? (
             <div className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
               {!task.completed ? (
                 <p className="tabular-nums">
@@ -290,85 +393,24 @@ export function RecoveryTaskResult({
               )}
             </div>
           ) : null}
-          <RecoveryProcessDetails
-            key={`details:${task.taskId}`}
-            task={task}
-            onOpenDirectory={onOpenDirectory}
-            onRetryArchives={onRetryArchives}
-          />
+          {!finished && processDetails}
         </div>
       </div>
-      <div className="byte-result-actions">
-        {task.completed && skippedDirectories.length > 0 && onRescan ? (
-          <Button size="sm" onClick={onRescan}>
-            继续扫描剩余目录
-          </Button>
-        ) : null}
-        {task.recoveredPassword != null ? (
-          <div className="byte-result-password flex items-center gap-2">
-            <code className="max-w-full truncate rounded bg-muted px-2 py-1 text-xs">
-              {showPassword ? task.recoveredPassword : "••••••••"}
-            </code>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onTogglePassword}
-              aria-label={showPassword ? "隐藏恢复密码" : "显示恢复密码"}
-            >
-              {showPassword ? (
-                <EyeOff className="size-3.5" />
-              ) : (
-                <Eye className="size-3.5" />
-              )}
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onCopyPassword}
-              aria-label={passwordCopied ? "恢复密码已复制" : "复制恢复密码"}
-            >
-              {passwordCopied ? (
-                <Check className="size-3.5 text-success-foreground" />
-              ) : (
-                <Copy className="size-3.5" />
-              )}
-            </Button>
+      {finished && (
+        <>
+          <div className="byte-result-links flex flex-wrap items-start gap-3">
+            {processDetails}
+            {report}
           </div>
-        ) : null}
-        {task.success || task.rootExtractionCompleted ? (
-          <div className="flex flex-wrap items-center gap-2">
-            {!task.running &&
-            task.contentDirectories?.length === 1 &&
-            task.contentDirectories[0] !== task.outputDirectory ? (
-              <Button
-                size="sm"
-                variant="outline"
-                title={pathForDisplay(task.contentDirectories[0])}
-                onClick={() => onOpenDirectory(task.contentDirectories![0])}
-              >
-                打开内层内容目录
-              </Button>
-            ) : null}
-            <Button
-              variant={incompleteScan ? "outline" : "default"}
-              size="sm"
-              className="shrink-0"
-              onClick={onOpenOutput}
-              title={pathForDisplay(task.outputDirectory)}
-            >
-              <PackageOpen data-icon="inline-start" />
-              打开解压文件夹
-            </Button>
-          </div>
-        ) : null}
-        {task.completed ? (
-          <RecoveryReportExport
-            key={`report:${task.taskId}`}
-            task={task}
-            onOpenDirectory={onOpenDirectory}
-          />
-        ) : null}
-      </div>
+          {tree}
+        </>
+      )}
+      {!finished && (
+        <div className="byte-result-actions">
+          {outputActions}
+          {report}
+        </div>
+      )}
     </div>
   )
 }
@@ -396,10 +438,14 @@ function taskRecoveryHint(task: RecoveryTaskStatus): string | null {
 }
 
 function RecoveryProcessDetails({
+  compact,
+  analysis,
   task,
   onOpenDirectory,
   onRetryArchives,
 }: {
+  compact: boolean
+  analysis?: ArchiveAnalysis | null
   task: RecoveryTaskStatus
   onOpenDirectory: (path: string) => void
   onRetryArchives?: (paths: string[]) => void
@@ -416,6 +462,7 @@ function RecoveryProcessDetails({
   const events = task.events ?? []
 
   if (
+    !(compact && task.archiveTree?.length) &&
     events.length === 0 &&
     !task.completedArchivePaths?.length &&
     !task.pendingArchivePaths?.length &&
@@ -428,15 +475,25 @@ function RecoveryProcessDetails({
 
   return (
     <>
-      <div className="mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5">
-        <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
-        <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-          {task.completed
-            ? "查看扫描记录、目录与引擎详情"
-            : latest
-              ? `最近：${recoveryStageLabel(latest.phase, latest.engine)} · ${formatCompactElapsed(latest.elapsedMs)}`
-              : "查看已完成和待处理归档"}
-        </p>
+      <div
+        className={
+          compact
+            ? undefined
+            : "mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+        }
+      >
+        {!compact && (
+          <>
+            <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
+            <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+              {task.completed
+                ? "查看扫描记录、目录与引擎详情"
+                : latest
+                  ? `最近：${recoveryStageLabel(latest.phase, latest.engine)} · ${formatCompactElapsed(latest.elapsedMs)}`
+                  : "查看已完成和待处理归档"}
+            </p>
+          </>
+        )}
         <Button
           type="button"
           variant="ghost"
@@ -444,10 +501,13 @@ function RecoveryProcessDetails({
           className="h-8 shrink-0 rounded-md px-2 text-xs"
           onClick={() => setOpen(true)}
         >
+          {compact && <ListTree data-icon="inline-start" />}
           详细过程
-          <Badge variant="secondary" className="font-normal tabular-nums">
-            {events.length}
-          </Badge>
+          {events.length > 0 && (
+            <Badge variant="secondary" className="font-normal tabular-nums">
+              {events.length}
+            </Badge>
+          )}
           <ChevronRight data-icon="inline-end" />
         </Button>
       </div>
@@ -491,6 +551,9 @@ function RecoveryProcessDetails({
             <p className="border-b border-border py-3 text-xs leading-relaxed text-muted-foreground">
               {task.message}
             </p>
+            {compact && task.archiveTree?.length ? (
+              <ArchiveStage analysis={analysis ?? null} task={task} />
+            ) : null}
             {task.timings?.length ? (
               <div className="space-y-1 border-b border-border py-3 text-xs">
                 <p className="font-medium">各阶段累计耗时</p>

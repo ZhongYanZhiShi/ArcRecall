@@ -665,9 +665,10 @@ async function verifyWorkflowRestart() {
   await expect(restoredQueue.getByRole("listitem").last()).toContainText(
     "普通归档.7z"
   )
+  await expect(restoredQueue).toHaveAttribute("data-settled", "true")
   await expect(
-    restoredQueue.getByRole("button", { name: "暂无待处理任务", exact: true })
-  ).toBeDisabled()
+    restoredQueue.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   await page.screenshot({
     path: join(evidence, "native-queue-restored.png"),
     animations: "disabled",
@@ -1048,9 +1049,13 @@ async function verifyDefault() {
     .getByRole("button", { name: "关闭", exact: true })
     .click()
   await page.getByRole("button", { name: "解压", exact: true }).click()
+  await expect(page.getByRole("region", { name: "批次队列" })).toHaveAttribute(
+    "data-settled",
+    "true"
+  )
   await expect(
-    page.getByRole("button", { name: "暂无待处理任务", exact: true })
-  ).toBeDisabled()
+    page.getByRole("button", { name: /按顺序处理|继续处理/ })
+  ).toHaveCount(0)
   await page.getByRole("button", { name: "打开解压选项" }).click()
   await page.getByLabel("记住任务队列").click()
   await expect(page.getByLabel("记住任务队列")).not.toBeChecked()
