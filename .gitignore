@@ -89,8 +89,14 @@ src-tauri/tauri.updater.release.conf.json
 !.env.example
 !.env.*.example
 
-# Local product docs (not tracked; keep on disk only)
+# Keep local product notes private. Track only public documentation.
 docs/
+!/docs/
+/docs/*
+!/docs/releasing.md
+!/docs/releasing.en.md
+!/docs/user-guide.md
+!/docs/user-guide.en.md
 
 # Local application data (SQLite / settings) — never commit user DBs
 *.db

@@ -4,6 +4,8 @@
 
 感谢你帮助改进 ArcRecall。Issue 和 Pull Request 均可使用中文或英文。
 
+[开始之前](#开始之前) · [报告问题](#报告问题) · [提议功能](#提议功能) · [本地开发](#本地开发) · [验证](#验证) · [提交 Pull Request](#提交-pull-request) · [Windows 构建](#windows-构建) · [许可证](#许可证)
+
 ## 开始之前
 
 - 新建 Issue 或 Pull Request 前，请先搜索是否已有相同内容。
@@ -23,6 +25,75 @@
 
 请先说明使用场景，再描述期望的实现方式。内容应包括当前遇到的困难、期望结果，以及考虑过的其他方案。
 
+## 本地开发
+
+需要稳定版 Rust、Node.js 22.12+（22.x）或 24+、pnpm 10+、mise，以及 [Tauri 平台依赖](https://v2.tauri.app/start/prerequisites/)。固定工具版本见 [mise.toml](./mise.toml)。
+
+```powershell
+git clone https://github.com/ZhongYanZhiShi/ArcRecall.git
+cd ArcRecall
+mise install
+pnpm install
+pnpm dev
+```
+
+`pnpm dev` 会启动桌面客户端。浏览器预览使用 `pnpm dev:web`，仅用于界面开发，文件处理需使用桌面版。
+
+### 项目结构
+
+- `src/`：Next.js 界面。
+- `src-tauri/`：Tauri 桌面适配层。
+- `crates/arc-recall-core/`：Rust 核心逻辑。
+
+## 验证
+
+请运行与本次改动相关的检查，并在 Pull Request 中记录命令和结果。
+
+```powershell
+pnpm lint
+pnpm typecheck
+pnpm test
+cargo test --workspace --all-targets --all-features
+```
+
+### 界面测试
+
+首次运行前执行 `pnpm exec playwright install chromium`，再用 `pnpm test:ui` 检查渲染与交互。浏览器测试模拟 IPC，桌面集成需另行验证。
+
+### 桌面测试
+
+原生测试需要 Windows、WebView2 和 7-Zip。按 [Windows CI](./.github/workflows/ci.yml) 的方式，在项目根目录构建独立的调试程序，再运行相关测试。
+
+```powershell
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location) "target/native-e2e"
+pnpm exec tauri build --debug --no-bundle
+pnpm test:desktop
+```
+
+建议使用单独的 PowerShell 会话，避免 `CARGO_TARGET_DIR` 影响后续构建。测试默认读取 `target/native-e2e/debug/arc-recall-desktop.exe` 和 `C:/Program Files/7-Zip/7z.exe`。路径不同时，分别设置 `ARC_RECALL_TEST_BINARY` 和 `ARC_RECALL_TEST_7ZIP`。
+
+| 测试范围                                             | 命令                                               |
+| ---------------------------------------------------- | -------------------------------------------------- |
+| 压缩预设、重试、密码确认、输出冲突和备份恢复         | `pnpm test:desktop:compression`                    |
+| 分别压缩、队列排序、失败重试和校验                   | `pnpm test:desktop:batch-compression`              |
+| 首次设置、右键菜单、分卷、空间预检、结果树和队列恢复 | `pnpm test:desktop:archive-extensions`             |
+| 重启后继续恢复                                       | `pnpm test:desktop:checkpoints`                    |
+| 扩展格式                                             | `pnpm test:desktop:additional-formats`             |
+| 后台任务偏好                                         | `pnpm test:desktop:background-settings`            |
+| 重复归档                                             | `pnpm test:desktop:duplicates`                     |
+| 完整目录索引                                         | `pnpm test:desktop:preview-index`                  |
+| 系统托盘与历史结果树                                 | `node scripts/desktop-smoke.mjs --background-only` |
+
+### 测试设计
+
+测试应保护可观察的行为和真实回归风险：
+
+- 保留数据持久化、凭据保护、并发与取消、失败回退和发布完整性测试。
+- 同一执行路径已有更完整的测试时，合并独有断言，删除重复用例。
+- 简单赋值、固定展示文案和路径拼接不必逐一测试；兼容性、输入边界和安全约束仍需覆盖。
+- 使用可重复的夹具和临时目录，不把依赖本机私人归档或历史数据库的诊断探针作为回归测试。
+- 用例名称描述场景或预期行为。使用通用文件名，保留触发问题所需的中文、空格、方括号或伪装后缀。
+
 ## 提交 Pull Request
 
 - 每个 Pull Request 只处理一个明确问题。
@@ -32,39 +103,9 @@
 - 安装方式、命令或行为发生变化时，请同步更新文档。
 - 避免夹带无关的格式化、生成文件或依赖更新。
 
-## 项目结构
+### 提交前检查
 
-- `src/`：Next.js 界面。
-- `src-tauri/`：Tauri 桌面适配层。
-- `crates/arc-recall-core/`：Rust 核心逻辑。
-
-环境配置、启动与打包方式见 [README](./README.md#本地开发)。
-
-## 验证
-
-请运行与本次改动相关的检查，并在 Pull Request 中记录命令和结果。未修改的应用不需要勾选对应检查项。
-
-```powershell
-pnpm lint
-pnpm typecheck
-pnpm test
-cargo test --workspace --all-targets --all-features
-```
-
-测试应保护可观察的行为和真实回归风险：
-
-- 保留数据持久化、凭据保护、并发与取消、失败回退和发布完整性测试。
-- 同一执行路径已有更完整的测试时，合并独有断言，删除重复用例。
-- 简单赋值、固定展示文案和路径拼接不必逐一测试；兼容性、输入边界和安全约束仍需覆盖。
-- 使用可重复的夹具和临时目录，不把依赖本机私人归档或历史数据库的诊断探针作为回归测试。
-- `pnpm test:ui` 验证渲染与交互；模拟 IPC 的浏览器测试不能替代 `pnpm test:desktop` 的原生集成验证。
-- `pnpm test:desktop:compression` 在真实 Tauri/WebView2 中验证压缩预设、历史重试、密码重新确认、输出冲突保留、备份恢复和重启持久化。
-- `pnpm test:desktop:archive-extensions` 在隔离数据目录及专用测试注册表键中验证首次推荐设置、右键菜单开关、第二实例交接、分卷与补卷、空间预检、嵌套结果树和压缩队列重启恢复。
-- `pnpm test:desktop:batch-compression` 验证分别打包、顺序调整、缺失来源失败后继续、失败项重试、自动校验及独立复查输出。
-- Windows CI 也运行 `test:desktop:checkpoints`、`test:desktop:additional-formats`、`test:desktop:background-settings`、`test:desktop:duplicates` 和 `test:desktop:preview-index`，分别覆盖断点重启、新格式、后台偏好、重复归档与完整目录索引。可用 `pnpm` 单独执行对应脚本。
-
-执行 `pnpm install` 会启用提交前钩子。每次提交前，
-钩子都会执行 Oxfmt 和 `cargo fmt` 格式检查；如果检查失败，请先运行：
+执行 `pnpm install` 会启用提交前钩子。每次提交前，钩子都会执行 Oxfmt 和 `cargo fmt` 格式检查；如果检查失败，请先运行：
 
 ```powershell
 pnpm format
@@ -73,22 +114,12 @@ cargo fmt --all
 
 项目目前不强制提交信息格式。
 
-## 本机发布环境
+## Windows 构建
 
-`pnpm release` 和 `pnpm package` 在子 PowerShell 中准备编译环境。针对 Intel 13/14 代 K 系列的混合架构 CPU，默认尝试按系统拓扑选择当前进程可用的能效核心，并在未指定 `CARGO_BUILD_JOBS` 时设为 4。这个措施曾解决本机发布时跨依赖出现的编译器访问异常，不代表已经确认硬件故障。它只影响本次进程及子进程，不修改 BIOS、系统电源配置或父终端。其他 CPU 保留原设置；探测失败会提示并回退。
+- `pnpm desktop:build` 构建附带离线资源的完整版。
+- `pnpm desktop:build:basic` 构建基础版。
 
-可通过 `ARC_RELEASE_CPU=default` 禁用选择，或用 `ARC_RELEASE_CPU=efficiency` 强制选择能效核心（不可用时停止）。直接调用 `pnpm release:local` 不经过 PowerShell 环境准备；推荐使用 `pnpm release`。
-
-GitHub 附件上传前会以最多 12 秒的无凭据请求探测 `uploads.github.com` 直连。可用时仅为上传子进程追加该域名到 `NO_PROXY`，保留原有例外和其他 API 的代理配置；不可用则沿用原网络配置。`ARC_RELEASE_UPLOAD_ROUTE` 支持 `auto`（默认）、`direct`（探测失败即停止）和 `proxy`（完全沿用现有配置，不额外探测）。探测成功只代表连接可用，不保证大文件吞吐量。
-
-每次附件上传默认最多等待 600 秒；可设置 `ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS` 为 60–7200 秒。上传失败或超时会保留本地产物及草稿，不自动覆盖同名附件，也不会正式发布。按输出中的产物目录核对草稿后，可用 `gh release upload` 补传缺失附件；正式发布前仍需核验五个附件的大小、SHA-256 和更新清单。避免直接重跑构建命令或用 `--clobber` 覆盖未经核对的附件。
-
-```powershell
-$env:ARC_RELEASE_CPU = 'efficiency'
-$env:ARC_RELEASE_UPLOAD_ROUTE = 'direct'
-$env:ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS = '1200'
-pnpm release
-```
+本地签名打包、版本发布和故障排查见[维护者发布指南](./docs/releasing.md)。
 
 ## 许可证
 
