@@ -104,6 +104,7 @@ fn filename(p: &Pattern, index: u32) -> String {
     }
 }
 pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
+    let _stem_cache = super::ScopedStemGroupCache::enter();
     let parent = path.parent().ok_or("无法定位归档目录")?;
     let mut result = VolumeDiagnostics {
         existing: vec![],
@@ -120,9 +121,26 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         if path.is_file() {
             result.existing.push(super::path_for_display(path));
         }
-        apply_analysis(&mut result);
+        apply_analysis(&mut result, path);
         return Ok(result);
     };
+    if let Ok(analysis) = super::analyze_archive(path)
+        && !(matches!(p.kind, Kind::RarOld | Kind::RarPart)
+            && matches!(
+                analysis.format,
+                super::ArchiveFormat::Rar3 | super::ArchiveFormat::Rar5
+            ))
+        && analysis.is_confirmed_standalone()
+    {
+        result.recognizable = true;
+        result.primary_path = analysis.archive_path;
+        result.existing = analysis
+            .volume_paths
+            .iter()
+            .map(|volume| super::path_for_display(volume))
+            .collect();
+        return Ok(result);
+    }
     if p.kind == Kind::Zip
         && path
             .extension()
@@ -237,12 +255,28 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
     result
         .warnings
         .push("文件名与归档头诊断不替代完整性检查；补齐卷后请重新检测。".into());
-    apply_analysis(&mut result);
+    apply_analysis(&mut result, path);
     Ok(result)
 }
-fn apply_analysis(result: &mut VolumeDiagnostics) {
+fn apply_analysis(result: &mut VolumeDiagnostics, selected: &Path) {
     match super::analyze_archive(&result.primary_path) {
         Ok(analysis) => {
+            if selected.is_file() {
+                let selected_canonical = selected.canonicalize().ok();
+                let includes_selected = selected_canonical
+                    .as_ref()
+                    .is_some_and(|target| analysis.volume_paths.iter().any(|v| v == target));
+                if !includes_selected
+                    && (analysis.volume_paths.len() > 1 || analysis.is_confirmed_standalone())
+                {
+                    result.recognizable = false;
+                    result.analysis_error = super::analyze_archive(selected)
+                        .err()
+                        .map(|e| e.to_string())
+                        .or_else(|| Some("所选文件不属于已识别的归档。".into()));
+                    return;
+                }
+            }
             result.recognizable = result.missing.is_empty();
             result.primary_path = analysis.archive_path;
             result.existing = analysis
@@ -277,5 +311,49 @@ mod tests {
         }
         let result = diagnose_volumes(&dir.path().join("资料.z01")).unwrap();
         assert_eq!(result.missing, vec!["资料.zip", "资料.z02"]);
+    }
+    #[test]
+    fn standalone_three_digit_numbered_seven_zip_archives_do_not_report_missing_volumes() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("[测试分组] 中文目录");
+        fs::create_dir(&folder).unwrap();
+        let next_header = b"header";
+        let mut bytes = vec![0u8; 32 + next_header.len()];
+        bytes[..6].copy_from_slice(b"7z\xbc\xaf\x27\x1c");
+        bytes[6..8].copy_from_slice(&[0, 4]);
+        bytes[12..20].copy_from_slice(&0u64.to_le_bytes());
+        bytes[20..28].copy_from_slice(&(next_header.len() as u64).to_le_bytes());
+        bytes[28..32].copy_from_slice(&crc32fast::hash(next_header).to_le_bytes());
+        let start_crc = crc32fast::hash(&bytes[12..32]);
+        bytes[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        bytes[32..].copy_from_slice(next_header);
+
+        let first = folder.join("独立归档.001");
+        let third = folder.join("独立归档.003");
+        fs::write(&first, &bytes).unwrap();
+        fs::write(&third, &bytes).unwrap();
+
+        for path in [&first, &third] {
+            let result = diagnose_volumes(path).unwrap();
+            let expected = super::super::path_for_display(&path.canonicalize().unwrap());
+            assert!(result.recognizable);
+            assert!(result.missing.is_empty());
+            assert_eq!(result.primary_path, expected);
+            assert_eq!(result.existing, vec![expected]);
+        }
+    }
+    #[test]
+    fn stemless_numeric_zip_split_with_missing_middle_volume_still_reports_gap() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("分卷包.001");
+        let third = dir.path().join("分卷包.003");
+        let mut partial_zip = b"PK\x03\x04".to_vec();
+        partial_zip.extend([0u8; 64]);
+        fs::write(&first, partial_zip).unwrap();
+        fs::write(&third, b"tail-fragment").unwrap();
+
+        let result = diagnose_volumes(&first).unwrap();
+        assert_eq!(result.missing, vec!["分卷包.002"]);
+        assert!(!result.recognizable);
     }
 }

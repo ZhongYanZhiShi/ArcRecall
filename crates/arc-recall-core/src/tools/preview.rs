@@ -1,12 +1,12 @@
 use super::seven_zip_listing::{ListingUse, read_entries};
-use super::{CancellationToken, ProcessRequest, analyze_archive, run_process};
+use super::{CancellationToken, ProcessRequest, run_process};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     fs,
     io::{BufRead, BufReader},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
 };
@@ -31,6 +31,13 @@ pub struct ArchivePreview {
     pub entries: Vec<ArchivePreviewEntry>,
     pub total_entries: usize,
     pub total_bytes: u64,
+    /// Bytes consumed by temporary split/LZ4 preparation while building the preview.
+    #[serde(skip)]
+    pub prepared_bytes: u64,
+    /// Effective archive byte size used for expansion-ratio checks (decoded inner
+    /// archive size for LZ4 wrappers, matching recovery and selective extraction).
+    #[serde(skip)]
+    pub effective_archive_bytes: u64,
     /// An incomplete index is never published.
     pub truncated: bool,
     pub matched_count: usize,
@@ -61,6 +68,8 @@ pub struct ArchivePreviewIndex {
     directory: tempfile::TempDir,
     total_entries: usize,
     total_bytes: u64,
+    prepared_bytes: u64,
+    effective_archive_bytes: u64,
     selection_error: Option<String>,
     matched_count: Mutex<Option<(PreviewFilter, usize)>>,
 }
@@ -73,11 +82,139 @@ impl ArchivePreviewIndex {
         workspace: &Path,
         cancellation: &CancellationToken,
     ) -> Result<Self, String> {
-        let analysis = analyze_archive(path).map_err(|e| e.to_string())?;
+        Self::build_with_limits(
+            path,
+            password,
+            seven_zip,
+            workspace,
+            cancellation,
+            &crate::settings::ExtractionLimits::default(),
+        )
+    }
+
+    pub fn build_with_limits(
+        path: &Path,
+        password: Option<&str>,
+        seven_zip: &Path,
+        workspace: &Path,
+        cancellation: &CancellationToken,
+        limits: &crate::settings::ExtractionLimits,
+    ) -> Result<Self, String> {
+        let budget = super::recovery::TaskDiskBudget::new(
+            u64::from(limits.max_gib) * 1024 * 1024 * 1024,
+            u64::from(limits.max_entries),
+        );
+        Self::build_with_budget(path, password, seven_zip, workspace, cancellation, &budget)
+    }
+
+    pub(super) fn build_with_budget(
+        path: &Path,
+        password: Option<&str>,
+        seven_zip: &Path,
+        workspace: &Path,
+        cancellation: &CancellationToken,
+        budget: &super::recovery::TaskDiskBudget,
+    ) -> Result<Self, String> {
+        let (analysis, mut explicit_type) = {
+            let _stem_cache = super::ScopedStemGroupCache::enter();
+            let analysis = super::recovery::analyze_archive_cancellable(path, Some(cancellation))
+                .map_err(|e| e.to_string())?;
+            let explicit_type = analysis
+                .seven_zip_single_volume_type_arg_cancellable(Some(cancellation))
+                .map_err(|e| e.to_string())?;
+            (analysis, explicit_type)
+        };
         let directory = tempfile::Builder::new()
             .prefix("archive-index-")
             .tempdir_in(workspace)
             .map_err(|e| e.to_string())?;
+        let budget_before = budget.remaining().0;
+        let materialized = super::recovery::materialize_split_archive(
+            &analysis,
+            directory.path(),
+            cancellation,
+            budget,
+        )
+        .map_err(|e| e.to_string())?;
+        let mut archive_path = materialized
+            .as_ref()
+            .map(|m| m.primary_path().to_path_buf())
+            .unwrap_or_else(|| PathBuf::from(&analysis.archive_path));
+        let mut effective_archive_bytes = analysis.file_size;
+        let mut lz4_temp = None;
+        if super::recovery::is_lz4_frame(&archive_path).map_err(|e| e.to_string())? {
+            let decoded = super::recovery::materialize_lz4_archive(
+                &archive_path,
+                analysis.format,
+                directory.path(),
+                cancellation,
+                budget,
+            )
+            .map_err(|e| e.to_string())?
+            .ok_or("无法准备内部归档。")?;
+            effective_archive_bytes = fs::metadata(&decoded).map_err(|e| e.to_string())?.len();
+            lz4_temp = Some(decoded.clone());
+            archive_path = decoded;
+            explicit_type = Some(analysis.format.seven_zip_type_arg());
+        }
+        let prepared_bytes = budget_before.saturating_sub(budget.remaining().0);
+        Self::build_from_prepared_in_dir(
+            directory,
+            &archive_path,
+            analysis.format,
+            explicit_type,
+            password,
+            seven_zip,
+            cancellation,
+            prepared_bytes,
+            effective_archive_bytes,
+            materialized,
+            lz4_temp,
+        )
+    }
+
+    pub(super) fn build_prepared(
+        archive_path: &Path,
+        format: super::ArchiveFormat,
+        explicit_type: Option<&str>,
+        password: Option<&str>,
+        seven_zip: &Path,
+        workspace: &Path,
+        cancellation: &CancellationToken,
+    ) -> Result<Self, String> {
+        let directory = tempfile::Builder::new()
+            .prefix("archive-index-")
+            .tempdir_in(workspace)
+            .map_err(|e| e.to_string())?;
+        Self::build_from_prepared_in_dir(
+            directory,
+            archive_path,
+            format,
+            explicit_type,
+            password,
+            seven_zip,
+            cancellation,
+            0,
+            0,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_from_prepared_in_dir(
+        directory: tempfile::TempDir,
+        archive_path: &Path,
+        format: super::ArchiveFormat,
+        explicit_type: Option<&str>,
+        password: Option<&str>,
+        seven_zip: &Path,
+        cancellation: &CancellationToken,
+        prepared_bytes: u64,
+        effective_archive_bytes: u64,
+        materialized: Option<super::recovery::SplitArchiveMaterialization>,
+        lz4_temp: Option<PathBuf>,
+    ) -> Result<Self, String> {
         let listing_path = directory.path().join("listing.txt");
         let mut request = ProcessRequest::new(seven_zip);
         request.current_dir = seven_zip.parent().map(Path::to_path_buf);
@@ -90,12 +227,21 @@ impl ArchivePreviewIndex {
             "-sccUTF-8".into(),
             "-bd".into(),
             "-y".into(),
+        ];
+        if let Some(type_arg) = explicit_type {
+            request.args.push(type_arg.into());
+        }
+        request.args.extend([
             OsString::from(format!("-p{}", password.unwrap_or("__arcrecall_preview__"))),
             "--".into(),
-            analysis.archive_path.into(),
-        ];
+            archive_path.as_os_str().to_owned(),
+        ]);
         let output = run_process(&request, Some(cancellation))
             .map_err(|e| format!("无法读取归档目录：{e}"))?;
+        drop(materialized);
+        if let Some(temp) = lz4_temp {
+            let _ = fs::remove_file(temp);
+        }
         if !output.success {
             return Err("无法读取目录：请检查分卷是否齐全；加密目录需要正确的已知密码。".into());
         }
@@ -104,11 +250,13 @@ impl ArchivePreviewIndex {
         }
         let reader = BufReader::new(fs::File::open(&listing_path).map_err(|e| e.to_string())?);
         let unnamed_stream = matches!(
-            analysis.format,
+            format,
             super::ArchiveFormat::Gzip | super::ArchiveFormat::Xz
         );
-        let index =
+        let mut index =
             Self::from_listing_with_stream(reader, directory, cancellation, unnamed_stream)?;
+        index.prepared_bytes = prepared_bytes;
+        index.effective_archive_bytes = effective_archive_bytes;
         fs::remove_file(listing_path).map_err(|e| e.to_string())?;
         Ok(index)
     }
@@ -197,6 +345,8 @@ impl ArchivePreviewIndex {
             directory,
             total_entries,
             total_bytes,
+            prepared_bytes: 0,
+            effective_archive_bytes: 0,
             selection_error,
             matched_count: Mutex::new(None),
         })
@@ -260,6 +410,8 @@ impl ArchivePreviewIndex {
             entries,
             total_entries: self.total_entries,
             total_bytes: self.total_bytes,
+            prepared_bytes: self.prepared_bytes,
+            effective_archive_bytes: self.effective_archive_bytes,
             truncated: false,
             matched_count,
             selection_error: self.selection_error.clone(),
@@ -412,12 +564,29 @@ pub fn preview_archive(
     seven_zip: &Path,
     cancellation: &CancellationToken,
 ) -> Result<ArchivePreview, String> {
-    ArchivePreviewIndex::build(
+    preview_archive_with_limits(
+        path,
+        password,
+        seven_zip,
+        cancellation,
+        &crate::settings::ExtractionLimits::default(),
+    )
+}
+
+pub fn preview_archive_with_limits(
+    path: &Path,
+    password: Option<&str>,
+    seven_zip: &Path,
+    cancellation: &CancellationToken,
+    limits: &crate::settings::ExtractionLimits,
+) -> Result<ArchivePreview, String> {
+    ArchivePreviewIndex::build_with_limits(
         path,
         password,
         seven_zip,
         &std::env::temp_dir(),
         cancellation,
+        limits,
     )?
     .query(&ArchivePreviewQuery::default())
 }

@@ -127,6 +127,10 @@ fn u64_at(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+pub(super) fn has_zip_end_record(path: &Path) -> Result<bool, RecoveryError> {
+    Ok(read_end(path)?.is_some())
+}
+
 fn read_end(path: &Path) -> Result<Option<EndRecord>, RecoveryError> {
     let mut file = fs::File::open(path)?;
     let size = file.metadata()?.len();
@@ -347,9 +351,20 @@ fn patch_cd_local_offset(cd_record: &mut [u8], new_local_offset: u64) -> bool {
 // A concatenated ZIP stores offsets relative to its own start, after the carrier.
 // Check both headers before accepting a footer beyond the normal signature scan.
 pub(super) fn has_appended_zip(file: &mut fs::File, size: u64) -> Result<bool, RecoveryError> {
+    has_valid_single_zip(file, size, true)
+}
+
+fn has_valid_single_zip(
+    file: &mut fs::File,
+    size: u64,
+    allow_nonzero_base: bool,
+) -> Result<bool, RecoveryError> {
     let Some(dir) = resolve_single_zip_directory(file, size)? else {
         return Ok(false);
     };
+    if !allow_nonzero_base && dir.base_offset != 0 {
+        return Ok(false);
+    }
     file.seek(SeekFrom::Start(dir.base_offset + dir.central_offset))?;
     let mut central = [0; 46];
     file.read_exact(&mut central)?;
@@ -748,7 +763,199 @@ fn part_number(extension: &str, numbered: bool) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|n| *n > 0)
 }
 
-pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> {
+pub(super) fn is_complete_single_zip(
+    path: &Path,
+    allow_nonzero_base: bool,
+) -> Result<bool, RecoveryError> {
+    let mut file = fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    // A file starting with a ZIP signature may be the first volume of a split ZIP
+    // containing a stored nested ZIP entry; require base_offset == 0 for those.
+    // On non-first numeric/spanned continuation parts, require a recognized carrier
+    // prefix for nonzero base offsets so raw continuation bytes followed by a stored
+    // nested ZIP cannot masquerade as a standalone archive.
+    let allow_nonzero_base = if allow_nonzero_base {
+        let mut head = [0u8; HEADER_PROBE_LIMIT];
+        let read = file.read(&mut head)?;
+        let head = &head[..read];
+        let starts_with_zip = head.len() >= 4
+            && matches!(
+                &head[..4],
+                b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08" | b"PK\x30\x30"
+            );
+        let non_first_part = is_non_first_split_extension(path);
+        !starts_with_zip && (!non_first_part || starts_with_known_carrier_magic(head))
+    } else {
+        false
+    };
+    if has_valid_single_zip(&mut file, size, allow_nonzero_base)? {
+        return Ok(true);
+    }
+    let Some(end) = read_end_from(&mut file, size)? else {
+        return Ok(false);
+    };
+    Ok(end.is_single_disk()
+        && end.locator.is_none()
+        && u16_at(&end.bytes, 8) == 0
+        && u16_at(&end.bytes, 10) == 0
+        && u32_at(&end.bytes, 12) == 0
+        && u32_at(&end.bytes, 16) == 0
+        && end.offset == 0)
+}
+
+fn is_standalone_non_zip_candidate(
+    path: &Path,
+    has_other_same_width_sibling: Option<bool>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<bool, RecoveryError> {
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
+    // Do not treat an embedded 7z/RAR/TAR inside a ZIP part as standalone when the
+    // file also ends with an enclosing ZIP EOCD (e.g. a `.zip.002` whose `.zip.001`
+    // is missing) or when a 7z has trailing outer bytes.
+    if read_end(path)?.is_some() {
+        return Ok(false);
+    }
+    if is_exact_standalone_seven_zip(path)?
+        || super::rar_volumes::is_complete_standalone_rar(path, cancellation)?
+        || is_complete_standalone_tar(path, true, cancellation)?
+    {
+        return Ok(true);
+    }
+    let has_other = match has_other_same_width_sibling {
+        Some(value) => value,
+        None => has_other_numbered_sibling(path, cancellation)?,
+    };
+    Ok(!has_other
+        && (is_complete_standalone_gzip(path, cancellation)?
+            || is_complete_standalone_xz(path, cancellation)?))
+}
+
+pub(super) fn split_zip_tail_index_bounds(
+    members: &[(u64, PathBuf)],
+    allow_straddle: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(Option<u64>, Option<u64>), RecoveryError> {
+    let mut prev_index: Option<u64> = None;
+    let mut rolling_tail = Vec::new();
+    let mut min_tail = None;
+    let mut max_tail = None;
+    for (index, candidate) in members {
+        if let Some(token) = cancellation {
+            ensure_not_cancelled(token)?;
+        }
+        let is_duplicate = prev_index == Some(*index);
+        if !allow_straddle {
+            if read_end(candidate)?.is_some() && !is_complete_single_zip(candidate, true)? {
+                min_tail.get_or_insert(*index);
+                max_tail = Some(*index);
+            }
+            continue;
+        }
+        if is_duplicate {
+            if read_end(candidate)?.is_some() && !is_complete_single_zip(candidate, true)? {
+                min_tail.get_or_insert(*index);
+                max_tail = Some(*index);
+            }
+            continue;
+        }
+        if prev_index.is_some_and(|prev| prev.checked_add(1) != Some(*index)) {
+            rolling_tail.clear();
+        }
+        prev_index = Some(*index);
+
+        let mut file = fs::File::open(candidate)?;
+        let size = file.metadata()?.len();
+        if size == 0 {
+            rolling_tail.clear();
+            continue;
+        }
+        let read_start = size.saturating_sub(END_SEARCH_SIZE);
+        file.seek(SeekFrom::Start(read_start))?;
+        let mut chunk = Vec::new();
+        file.take(END_SEARCH_SIZE).read_to_end(&mut chunk)?;
+
+        let found_end = if size >= END_SEARCH_SIZE {
+            rolling_tail = chunk;
+            find_end(&rolling_tail, read_start).is_some()
+        } else {
+            rolling_tail.extend_from_slice(&chunk);
+            if rolling_tail.len() > END_SEARCH_SIZE as usize {
+                let drop_len = rolling_tail.len() - END_SEARCH_SIZE as usize;
+                rolling_tail.drain(..drop_len);
+            }
+            find_end(&rolling_tail, 0).is_some()
+        };
+        if found_end && !is_complete_single_zip(candidate, true)? {
+            min_tail.get_or_insert(*index);
+            max_tail = Some(*index);
+        }
+    }
+    Ok((min_tail, max_tail))
+}
+
+fn inspect_enclosing_zip_sibling_evidence(
+    path: &Path,
+    base: &Path,
+    numbered: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<(bool, Option<bool>), RecoveryError> {
+    let Some(stem) = base.file_name().and_then(|value| value.to_str()) else {
+        return Ok((false, None));
+    };
+    let Some(parent) = path.parent() else {
+        return Ok((false, None));
+    };
+    let ext_str = path.extension().and_then(|value| value.to_str());
+    let self_index = ext_str
+        .and_then(|ext| part_number(ext, numbered))
+        .map(u64::from);
+    let numeric_filter = if numbered {
+        ext_str
+            .zip(self_index)
+            .map(|(ext, index)| (ext.len(), ext.len() > decimal_digits(index)))
+    } else {
+        None
+    };
+    let summary = stem_group_summary(parent, stem, !numbered, numeric_filter, true, cancellation)?;
+    let has_incomplete_preceding = summary
+        .min_incomplete_index
+        .is_some_and(|min| self_index.is_none_or(|index| min < index));
+    let has_non_standalone_later = summary
+        .max_non_standalone_index
+        .is_some_and(|max| self_index.is_some_and(|index| max > index));
+    let has_other_split_zip_tail = summary
+        .min_split_zip_tail_index
+        .is_some_and(|min| self_index != Some(min))
+        || summary
+            .max_split_zip_tail_index
+            .is_some_and(|max| self_index != Some(max));
+    let has_other_terminal_zip =
+        !numbered && self_index.is_some() && summary.has_split_terminal_zip;
+    let has_other_same_width = if !numbered {
+        Some(false)
+    } else {
+        ext_str
+            .zip(self_index)
+            .and_then(|(ext, index)| summary.has_other_compatible_numeric_sibling(ext.len(), index))
+    };
+    Ok((
+        has_incomplete_preceding
+            || has_non_standalone_later
+            || has_other_split_zip_tail
+            || has_other_terminal_zip,
+        has_other_same_width,
+    ))
+}
+
+pub(super) fn resolve(
+    path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ZipVolumes>, RecoveryError> {
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
     let Some(extension) = path.extension().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
@@ -757,6 +964,85 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
     if !numbered && !zip_extension(path) && part_number(extension, false).is_none() {
         return Ok(None);
     }
+    let self_numeric_filter = if numbered {
+        part_number(extension, true).map(|n| {
+            (
+                extension.len(),
+                extension.len() > decimal_digits(u64::from(n)),
+            )
+        })
+    } else {
+        None
+    };
+    let numbered_cache_key = if numbered && part_number(extension, true) != Some(1) {
+        path.parent()
+            .zip(base.file_name().and_then(|value| value.to_str()))
+    } else {
+        None
+    };
+    let volume_result = if let Some((parent, stem)) = numbered_cache_key
+        && let Some((width, has_lz)) = self_numeric_filter
+        && let Some(cached_error) = cached_numbered_zip_error(parent, stem, width, has_lz)
+    {
+        Err(RecoveryError::InvalidArchive(cached_error))
+    } else {
+        let result = resolve_volume_set(path, &base, extension, numbered, cancellation);
+        if numbered
+            && let Some((width, has_lz)) = self_numeric_filter
+            && let Err(RecoveryError::InvalidArchive(ref message)) = result
+            && let Some(parent) = path.parent()
+            && let Some(stem) = base.file_name().and_then(|value| value.to_str())
+        {
+            cache_numbered_zip_error(parent, stem, width, has_lz, message.clone());
+        }
+        result
+    };
+    match volume_result {
+        Ok(result) => Ok(result),
+        Err(RecoveryError::Cancelled) => Err(RecoveryError::Cancelled),
+        Err(error) => {
+            // Only fall back to standalone recognition after verifying surrounding
+            // siblings do not form a valid enclosing ZIP set or show evidence of
+            // an incomplete enclosing ZIP volume set.
+            let (has_enclosing_evidence, has_other_same_width) =
+                inspect_enclosing_zip_sibling_evidence(path, &base, numbered, cancellation)?;
+            if !has_enclosing_evidence {
+                if is_complete_single_zip(path, true)? {
+                    let canonical = path.canonicalize()?;
+                    return Ok(Some(ZipVolumes {
+                        primary: canonical.clone(),
+                        paths: vec![canonical],
+                    }));
+                }
+                if is_standalone_non_zip_candidate(path, has_other_same_width, cancellation)? {
+                    return Ok(None);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn resolve_volume_set(
+    path: &Path,
+    base: &Path,
+    extension: &str,
+    numbered: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ZipVolumes>, RecoveryError> {
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
+    let self_numeric_filter = if numbered {
+        part_number(extension, true).map(|n| {
+            (
+                extension.len(),
+                extension.len() > decimal_digits(u64::from(n)),
+            )
+        })
+    } else {
+        None
+    };
     // A misleading ZIP suffix must not override another format's actual header.
     let mut prefix = [0; HEADER_PROBE_LIMIT];
     let length = fs::File::open(path)?.read(&mut prefix)?;
@@ -776,19 +1062,29 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
         return Ok(None);
     }
     let mut parts = BTreeMap::new();
+    let mut all_numbered_parts = BTreeMap::new();
+    let mut duplicate_all_numbered = false;
     let mut tail = None;
     let stem = base.file_name().and_then(|s| s.to_str()).unwrap_or("");
-    for entry in fs::read_dir(path.parent().unwrap_or_else(|| Path::new(".")))? {
+    for (entry_idx, entry) in
+        fs::read_dir(path.parent().unwrap_or_else(|| Path::new(".")))?.enumerate()
+    {
+        if entry_idx.is_multiple_of(1024)
+            && let Some(token) = cancellation
+        {
+            ensure_not_cancelled(token)?;
+        }
         let entry = entry?;
-        let candidate = entry.path();
-        if !entry.file_type()?.is_file()
-            || !candidate
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+        let file_name = entry.file_name();
+        if !Path::new(&file_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(stem))
+            || !entry.file_type()?.is_file()
         {
             continue;
         }
+        let candidate = entry.path();
         let Some(ext) = candidate.extension().and_then(|s| s.to_str()) else {
             continue;
         };
@@ -796,10 +1092,20 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
             if tail.replace(candidate).is_some() {
                 return Err(invalid("存在多个同名尾卷，无法确定分卷组。"));
             }
-        } else if let Some(number) = part_number(ext, numbered)
-            && parts.insert(number, candidate).is_some()
-        {
-            return Err(invalid(format!("卷号 {number} 重复，无法确定分卷顺序。")));
+        } else if let Some(number) = part_number(ext, numbered) {
+            if numbered
+                && all_numbered_parts
+                    .insert(number, candidate.clone())
+                    .is_some()
+            {
+                duplicate_all_numbered = true;
+            }
+            if self_numeric_filter.is_none_or(|(width, has_lz)| {
+                numeric_extensions_compatible(width, has_lz, ext.len(), u64::from(number))
+            }) && parts.insert(number, candidate).is_some()
+            {
+                return Err(invalid(format!("卷号 {number} 重复，无法确定分卷顺序。")));
+            }
         }
     }
     if other_format
@@ -823,6 +1129,27 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
     if !numbered && parts.is_empty() && selected_end.is_none() && zip_extension(path) {
         return Ok(None);
     }
+    if numbered
+        && !duplicate_all_numbered
+        && all_numbered_parts.len() > parts.len()
+        && all_numbered_parts.len() > 1
+    {
+        match validate_volume_parts(&all_numbered_parts, None, stem, true, cancellation) {
+            Ok(Some(mixed)) => return Ok(Some(mixed)),
+            Err(RecoveryError::Cancelled) => return Err(RecoveryError::Cancelled),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    validate_volume_parts(&parts, tail, stem, numbered, cancellation)
+}
+
+fn validate_volume_parts(
+    parts: &BTreeMap<u32, PathBuf>,
+    tail: Option<PathBuf>,
+    stem: &str,
+    numbered: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<ZipVolumes>, RecoveryError> {
     let tail = if numbered {
         parts
             .last_key_value()
@@ -833,6 +1160,9 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
     };
     let mut paths = Vec::new();
     for (index, (number, part)) in parts.iter().enumerate() {
+        if let Some(token) = cancellation {
+            ensure_not_cancelled(token)?;
+        }
         let expected = index as u32 + 1;
         if *number != expected {
             return Err(invalid(format!(
@@ -846,8 +1176,18 @@ pub(super) fn resolve(path: &Path) -> Result<Option<ZipVolumes>, RecoveryError> 
         }
         paths.push(part.canonicalize()?);
     }
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
     if !numbered {
         paths.push(tail.canonicalize()?);
+    } else if paths.len() == 1 && is_complete_single_zip(&paths[0], true)? {
+        return Ok(Some(ZipVolumes {
+            primary: paths[0].clone(),
+            paths,
+        }));
+    } else if paths.len() > 1 && is_complete_single_zip(&tail, true)? {
+        return Err(invalid("尾卷是独立 ZIP，与所选分卷不属于同一组。"));
     }
     let disks = Disks::new(&paths)?;
     // Byte-split ZIPs may split the EOCD or ZIP64 locator across files.

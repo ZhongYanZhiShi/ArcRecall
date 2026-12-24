@@ -696,7 +696,14 @@ fn unaligned_media_carrier_zip_stages_compact_archive_and_extracts_hashes() {
             perl: dir.path().join("unused"),
         };
         assert!(
-            verify_password(&staged, password, &tools, &CancellationToken::default()).unwrap(),
+            verify_password(
+                &staged,
+                password,
+                Some(ArchiveFormat::Zip.seven_zip_type_arg()),
+                &tools,
+                &CancellationToken::default(),
+            )
+            .unwrap(),
             "{label}: staged compact ZIP must verify with real 7-Zip"
         );
 
@@ -915,4 +922,63 @@ fn oversized_single_entry_zipcrypto_carrier_recovers_via_prefilter_without_zip2j
         verification_calls < 30,
         "prefilter should avoid spawning 7-Zip per candidate; observed {verification_calls} calls"
     );
+}
+
+#[test]
+fn standalone_numbered_zips_and_disguised_non_first_parts_are_recognized_independently() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip_bytes = ordinary_zip_bytes(dir.path());
+    let first_zip = dir.path().join("独立归档.zip.01");
+    let second_zip = dir.path().join("独立归档.zip.02");
+    fs::write(&first_zip, &zip_bytes).unwrap();
+    fs::write(&second_zip, &zip_bytes).unwrap();
+
+    for path in [&first_zip, &second_zip] {
+        let analysis = analyze_archive(path).unwrap();
+        assert_eq!(analysis.format, ArchiveFormat::Zip);
+        assert_eq!(analysis.volume_count, 1);
+        assert_eq!(
+            analysis.archive_path,
+            path_for_display(&path.canonicalize().unwrap())
+        );
+    }
+
+    let standalone_z01 = dir.path().join("同名独立.z01");
+    let standalone_zip = dir.path().join("同名独立.zip");
+    fs::write(&standalone_z01, &zip_bytes).unwrap();
+    fs::write(&standalone_zip, &zip_bytes).unwrap();
+    for path in [&standalone_z01, &standalone_zip] {
+        let analysis = analyze_archive(path).unwrap();
+        assert_eq!(analysis.format, ArchiveFormat::Zip);
+        assert_eq!(analysis.volume_count, 1);
+        assert_eq!(
+            analysis.archive_path,
+            path_for_display(&path.canonicalize().unwrap())
+        );
+    }
+
+    let next_header = b"nexthead";
+    let mut standalone_7z = vec![0u8; 32 + next_header.len()];
+    standalone_7z[..SEVEN_ZIP_SIGNATURE.len()].copy_from_slice(SEVEN_ZIP_SIGNATURE);
+    standalone_7z[6..8].copy_from_slice(&[0, 4]);
+    standalone_7z[12..20].copy_from_slice(&0u64.to_le_bytes());
+    standalone_7z[20..28].copy_from_slice(&(next_header.len() as u64).to_le_bytes());
+    standalone_7z[28..32].copy_from_slice(&test_crc32(next_header).to_le_bytes());
+    let start_crc = test_crc32(&standalone_7z[12..32]);
+    standalone_7z[8..12].copy_from_slice(&start_crc.to_le_bytes());
+    standalone_7z[32..].copy_from_slice(next_header);
+
+    let disguised_first = dir.path().join("伪装归档.zip.01");
+    let disguised_second = dir.path().join("伪装归档.zip.02");
+    fs::write(&disguised_first, &standalone_7z).unwrap();
+    fs::write(&disguised_second, &standalone_7z).unwrap();
+    for path in [&disguised_first, &disguised_second] {
+        let analysis = analyze_archive(path).unwrap();
+        assert_eq!(analysis.format, ArchiveFormat::SevenZip);
+        assert_eq!(analysis.volume_count, 1);
+        assert_eq!(
+            analysis.archive_path,
+            path_for_display(&path.canonicalize().unwrap())
+        );
+    }
 }

@@ -87,15 +87,24 @@ pub(crate) async fn archive_preview(
         id: id.clone(),
     };
     let seven_zip = crate::engine_commands::require_seven_zip(&state).await?;
+    let limits = state
+        .settings
+        .lock()
+        .map_err(|e| e.to_string())?
+        .load()
+        .map_err(|e| e.to_string())?
+        .recovery
+        .extraction_limits;
     let workspace = state.recovery_session.directory().to_path_buf();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = guard;
-        let index = Arc::new(ArchivePreviewIndex::build(
+        let index = Arc::new(ArchivePreviewIndex::build_with_limits(
             std::path::Path::new(&path),
             password.as_deref(),
             &seven_zip,
             &workspace,
             &lease.cancellation,
+            &limits,
         )?);
         let page = index.query(&ArchivePreviewQuery::default())?;
         let _building = sessions.building.lock().map_err(|e| e.to_string())?;

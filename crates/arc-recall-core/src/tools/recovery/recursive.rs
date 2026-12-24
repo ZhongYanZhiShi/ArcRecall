@@ -954,6 +954,7 @@ fn find_new_or_changed_archives(
             cancelled: false,
         });
     }
+    let _stem_cache = super::ScopedStemGroupCache::enter();
     let mut archives = Vec::with_capacity(max_archives.min(16));
     let mut named_archives = HashSet::new();
     let mut named_members = HashSet::new();
@@ -976,7 +977,7 @@ fn find_new_or_changed_archives(
                     .get(&path)
                     .is_none_or(|previous| current.has_changed_since(previous))
             {
-                match super::archive::resolve_named_archive_paths(&path) {
+                match super::archive::resolve_named_archive_paths(&path, Some(cancellation)) {
                     Ok(Some((primary, members))) => {
                         // Cache only members of a successfully validated set, for
                         // this scan. Keep ReadDir's parent spelling (canonical
@@ -991,6 +992,7 @@ fn find_new_or_changed_archives(
                             archives.push(primary);
                         }
                     }
+                    Err(RecoveryError::Cancelled) => return false,
                     Ok(None) | Err(_)
                         if !excluded.contains(&path)
                             && detect_nested_archive_format(&path).is_ok() =>

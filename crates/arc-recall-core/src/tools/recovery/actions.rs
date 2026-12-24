@@ -57,7 +57,15 @@ fn action(
     cancellation: &CancellationToken,
     limits: &crate::settings::ExtractionLimits,
 ) -> Result<ArchiveActionResult, String> {
-    let analysis = analyze_archive(&request.path).map_err(|e| e.to_string())?;
+    let (analysis, mut explicit_type) = {
+        let _stem_cache = ScopedStemGroupCache::enter();
+        let analysis = analyze_archive_cancellable(&request.path, Some(cancellation))
+            .map_err(|e| e.to_string())?;
+        let explicit_type = analysis
+            .seven_zip_single_volume_type_arg_cancellable(Some(cancellation))
+            .map_err(|e| e.to_string())?;
+        (analysis, explicit_type)
+    };
     let budget = TaskDiskBudget::new(
         u64::from(limits.max_gib) * 1024 * 1024 * 1024,
         u64::from(limits.max_entries),
@@ -68,11 +76,14 @@ fn action(
         .as_ref()
         .map(|m| m.primary_path().to_path_buf())
         .unwrap_or_else(|| PathBuf::from(&analysis.archive_path));
+    let mut archive_bytes = analysis.file_size;
     if is_lz4_frame(&archive).map_err(|e| e.to_string())? {
         archive =
             materialize_lz4_archive(&archive, analysis.format, workspace, cancellation, &budget)
                 .map_err(|e| e.to_string())?
                 .ok_or("无法准备内部归档。")?;
+        archive_bytes = fs::metadata(&archive).map_err(|e| e.to_string())?.len();
+        explicit_type = Some(analysis.format.seven_zip_type_arg());
     }
     let tools = RecoveryToolPaths {
         seven_zip: seven_zip.into(),
@@ -90,15 +101,15 @@ fn action(
         process.current_dir = seven_zip.parent().map(Path::to_path_buf);
         process.timeout = std::time::Duration::from_secs(24 * 60 * 60);
         process.max_output_bytes = 1024 * 1024;
-        process.args = vec![
-            "t".into(),
-            "-y".into(),
-            "-bd".into(),
-            "-bso0".into(),
+        process.args = vec!["t".into(), "-y".into(), "-bd".into(), "-bso0".into()];
+        if let Some(type_arg) = explicit_type {
+            process.args.push(type_arg.into());
+        }
+        process.args.extend([
             seven_zip::seven_zip_password_arg(password),
             "--".into(),
             archive.into_os_string(),
-        ];
+        ]);
         let output =
             run_process(&process, Some(cancellation)).map_err(|_| "完整性检查未完成，请重试。")?;
         if !output.success {
@@ -114,8 +125,10 @@ fn action(
     }
     // Rebuild from the current source before extraction; a retained UI index is
     // never used as authority for filesystem writes.
-    let listing = super::super::preview::ArchivePreviewIndex::build(
+    let listing = super::super::preview::ArchivePreviewIndex::build_prepared(
         &archive,
+        analysis.format,
+        explicit_type,
         Some(password),
         seven_zip,
         workspace,
@@ -129,7 +142,7 @@ fn action(
             .map(|e| e.size)
             .fold(0u64, u64::saturating_add),
     };
-    seven_zip::check_extraction_budget(declared, analysis.file_size, &budget)
+    seven_zip::check_extraction_budget(declared, archive_bytes, &budget)
         .map_err(|e| e.to_string())?;
     let parent = request
         .output_parent
@@ -166,9 +179,10 @@ fn action(
     };
     let input = RecoveryInput {
         job: &job,
-        archive_bytes: analysis.file_size,
+        archive_bytes,
         disk_budget: &budget,
         cached_listing: None,
+        seven_zip_type_arg: explicit_type,
     };
     let extraction = seven_zip::extract_preflighted(
         &input,

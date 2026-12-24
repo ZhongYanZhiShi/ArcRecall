@@ -12,7 +12,10 @@ pub mod volume_diagnostics;
 pub use folder_scan::{FolderScanResult, scan_archive_folder};
 mod recovery;
 mod runner;
-pub use preview::{ArchivePreview, ArchivePreviewIndex, ArchivePreviewQuery, preview_archive};
+pub use preview::{
+    ArchivePreview, ArchivePreviewIndex, ArchivePreviewQuery, preview_archive,
+    preview_archive_with_limits,
+};
 
 pub use bundle::{
     ENGINE_BUNDLE_MANIFEST_VERSION, ENGINE_BUNDLE_TARGET, EngineBundleError, EngineComponentStatus,
@@ -36,13 +39,15 @@ pub use recovery::{
     RecoveryCapabilities, RecoveryCheckpointInfo, RecoveryCheckpointOptions, RecoveryComputeDevice,
     RecoveryComputeMode, RecoveryDictionary, RecoveryError, RecoveryJob, RecoveryMethodCapability,
     RecoveryOperation, RecoveryPhase, RecoveryResult, RecoveryTiming, RecoveryToolPaths,
-    RecoveryUpdate, RecursiveRecoveryOptions, RecursiveRecoveryResult, SkippedScanDirectory,
-    analyze_archive, available_space, check_extraction_limits, create_repaired_archive_copy,
-    delete_recovery_checkpoint, detect_archive_format, fingerprint_archive_sha256,
+    RecoveryUpdate, RecursiveRecoveryOptions, RecursiveRecoveryResult, ScopedStemGroupCache,
+    SkippedScanDirectory, analyze_archive, analyze_archive_cancellable, available_space,
+    check_extraction_limits, create_repaired_archive_copy, delete_recovery_checkpoint,
+    detect_archive_format, fingerprint_archive_sha256,
     fingerprint_archive_sha256_with_cancellation, fingerprint_file_sha256,
     list_recovery_checkpoints, path_for_display, probe_recovery_capabilities, recover_and_extract,
     recover_and_extract_lazy, recover_and_extract_recursive_lazy, recovery_checkpoint_info,
     resume_recursive_scan_lazy, run_archive_action, run_archive_action_with_limits,
+    same_filesystem_volume,
 };
 pub use runner::{
     CancellationToken, ProcessOutput, ProcessRequest, ProcessRunnerError, run_process,

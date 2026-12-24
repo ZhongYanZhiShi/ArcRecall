@@ -1,4 +1,4 @@
-use super::{CancellationToken, analyze_archive, path_for_display};
+use super::{CancellationToken, path_for_display};
 use serde::Serialize;
 use std::{
     collections::{HashSet, VecDeque},
@@ -74,6 +74,7 @@ pub fn scan_archive_folder(
     if !metadata.is_dir() || is_link(&metadata) {
         return Err("请选择普通文件夹，不支持链接或目录联接。".into());
     }
+    let _stem_cache = super::ScopedStemGroupCache::enter();
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut pending = VecDeque::from([(root, 0usize)]);
     let mut seen = HashSet::new();
@@ -132,7 +133,7 @@ pub fn scan_archive_folder(
             if !metadata.is_file() || seen.contains(&key(&path)) {
                 continue;
             }
-            match analyze_archive(&path) {
+            match super::recovery::analyze_archive_cancellable(&path, Some(cancellation)) {
                 Ok(analysis) => {
                     let primary = key(Path::new(&analysis.archive_path));
                     let duplicate = seen.contains(&primary);
@@ -151,6 +152,10 @@ pub fn scan_archive_folder(
                             volume_count: analysis.volume_count,
                         });
                     }
+                }
+                Err(super::RecoveryError::Cancelled) => {
+                    result.cancelled = true;
+                    break 'scan;
                 }
                 Err(error) => {
                     result.ignored_files += 1;

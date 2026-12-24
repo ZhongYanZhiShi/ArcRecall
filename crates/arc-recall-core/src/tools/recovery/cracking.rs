@@ -714,7 +714,13 @@ fn run_internal_dictionary(
         report(update);
         let verified =
             match super::timed_operation(super::RecoveryOperation::Verification, report, |_| {
-                verify_password(&job.archive_path, &line, tools, cancellation)
+                verify_password(
+                    &job.archive_path,
+                    &line,
+                    input.seven_zip_type_arg,
+                    tools,
+                    cancellation,
+                )
             }) {
                 Ok(verified) => verified,
                 // Use the actual Windows spawn limit, including argument quoting and paths.
@@ -1540,7 +1546,13 @@ fn verify_crack_attempt(
         format!("{engine} 已找到候选密码，正在用 7-Zip 复验。"),
     ));
     if !super::timed_operation(super::RecoveryOperation::Verification, report, |_| {
-        verify_password(&job.archive_path, &password, tools, cancellation)
+        verify_password(
+            &job.archive_path,
+            &password,
+            input.seven_zip_type_arg,
+            tools,
+            cancellation,
+        )
     })? {
         return Ok(None);
     }
@@ -1844,6 +1856,7 @@ mod tests {
             archive_bytes: 0,
             disk_budget: &super::super::TaskDiskBudget::default(),
             cached_listing: None,
+            seven_zip_type_arg: None,
         };
         let result = finish_external_dictionary(
             &input,

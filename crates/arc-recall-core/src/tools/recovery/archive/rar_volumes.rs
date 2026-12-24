@@ -14,6 +14,8 @@ struct VolumeInfo {
     number: Option<u64>,
     first: Option<bool>,
     next: Option<bool>,
+    end_header: bool,
+    at_eof: bool,
 }
 
 enum Naming {
@@ -79,7 +81,42 @@ fn invalid(message: &str) -> RecoveryError {
     RecoveryError::InvalidArchive(format!("RAR 分卷：{message}"))
 }
 
-pub(super) fn resolve(path: &Path) -> Result<Option<RarVolumes>, RecoveryError> {
+pub(super) fn is_complete_standalone_rar(
+    path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<bool, RecoveryError> {
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
+    let Some(format) = signature(path)? else {
+        return Ok(false);
+    };
+    let info = match inspect_inner(path, format, true, cancellation) {
+        Ok(info) => info,
+        Err(RecoveryError::Cancelled) => return Err(RecoveryError::Cancelled),
+        Err(_) => return Ok(false),
+    };
+    if is_non_first_split_extension(path) && !info.at_eof {
+        return Ok(false);
+    }
+    Ok(info.volume == Some(false)
+        && match format {
+            ArchiveFormat::Rar5 => info.end_header && info.next == Some(false),
+            ArchiveFormat::Rar3 => {
+                info.next != Some(true)
+                    && (info.end_header || !has_other_numbered_sibling(path, cancellation)?)
+            }
+            _ => false,
+        })
+}
+
+pub(super) fn resolve(
+    path: &Path,
+    cancellation: Option<&CancellationToken>,
+) -> Result<Option<RarVolumes>, RecoveryError> {
+    if let Some(token) = cancellation {
+        ensure_not_cancelled(token)?;
+    }
     let Some(format) = signature(path)? else {
         return Ok(None);
     };
@@ -90,12 +127,17 @@ pub(super) fn resolve(path: &Path) -> Result<Option<RarVolumes>, RecoveryError> 
     else {
         return Ok(None);
     };
-    let selected = inspect(path, format)?;
+    let selected = inspect_inner(path, format, false, cancellation)?;
     if selected.volume == Some(false) {
         return Ok(None);
     }
     let mut parts = BTreeMap::new();
     for (count, entry) in fs::read_dir(path.parent().unwrap())?.enumerate() {
+        if count.is_multiple_of(1024)
+            && let Some(token) = cancellation
+        {
+            ensure_not_cancelled(token)?;
+        }
         if count >= 20_000 {
             return Err(invalid("同级目录条目过多，无法完整检查卷组。"));
         }
@@ -120,13 +162,16 @@ pub(super) fn resolve(path: &Path) -> Result<Option<RarVolumes>, RecoveryError> 
     let mut paths = Vec::new();
     let last = parts.len().saturating_sub(1);
     for (position, (number, part)) in parts.into_iter().enumerate() {
+        if let Some(token) = cancellation {
+            ensure_not_cancelled(token)?;
+        }
         if number != position as u64 {
             return Err(invalid("缺少首卷或中间分卷，请补齐连续卷组。"));
         }
         if signature(&part)? != Some(format) {
             return Err(invalid("分卷格式不一致或文件头已损坏。"));
         }
-        let info = inspect(&part, format)?;
+        let info = inspect_inner(&part, format, false, cancellation)?;
         if info.volume == Some(false) && (last > 0 || selected.volume == Some(true))
             || info.number.is_some_and(|value| value != number)
             || info.first.is_some_and(|value| value != (position == 0))
@@ -182,14 +227,25 @@ fn vint(bytes: &[u8], cursor: &mut usize) -> Result<u64, RecoveryError> {
     Err(invalid("文件头整数过长。"))
 }
 
-fn inspect(path: &Path, format: ArchiveFormat) -> Result<VolumeInfo, RecoveryError> {
+fn inspect_inner(
+    path: &Path,
+    format: ArchiveFormat,
+    verify_complete: bool,
+    cancellation: Option<&CancellationToken>,
+) -> Result<VolumeInfo, RecoveryError> {
     let mut file = fs::File::open(path)?;
     let length = file.metadata()?.len();
     let mut offset = if format == ArchiveFormat::Rar5 { 8 } else { 7 };
     let mut info = VolumeInfo::default();
     let mut header_bytes = 0u64;
-    for _ in 0..100_000 {
+    for index in 0usize..100_000 {
+        if index.is_multiple_of(256)
+            && let Some(token) = cancellation
+        {
+            ensure_not_cancelled(token)?;
+        }
         if offset == length && format == ArchiveFormat::Rar3 && info.volume.is_some() {
+            info.at_eof = true;
             return Ok(info);
         }
         if offset >= length {
@@ -240,6 +296,9 @@ fn inspect(path: &Path, format: ArchiveFormat) -> Result<VolumeInfo, RecoveryErr
                 .filter(|_| cursor <= end)
                 .ok_or_else(|| invalid("文件头边界无效。"))?;
             if kind == 4 {
+                if verify_complete {
+                    return Err(invalid("加密文件头无法在不提供密码时确认完整性。"));
+                }
                 return Ok(info);
             } // Encrypted headers: completeness is checked by 7-Zip after supplying a password.
             if kind == 1 {
@@ -251,11 +310,17 @@ fn inspect(path: &Path, format: ArchiveFormat) -> Result<VolumeInfo, RecoveryErr
                     0
                 });
                 info.first = info.number.map(|number| number == 0);
-                if info.volume == Some(false) {
+                if !verify_complete && info.volume == Some(false) {
                     return Ok(info);
                 }
             } else if kind == 5 {
+                info.end_header = true;
                 info.next = Some(vint(fields, &mut cursor)? & 1 != 0);
+                let header_size = (4 + encoded_size.len() + size) as u64;
+                info.at_eof = offset
+                    .checked_add(header_size)
+                    .and_then(|v| v.checked_add(data_size))
+                    == Some(length);
                 return Ok(info);
             }
             ((4 + encoded_size.len() + size) as u64, data_size)
@@ -287,11 +352,18 @@ fn inspect(path: &Path, format: ArchiveFormat) -> Result<VolumeInfo, RecoveryErr
                 if flags & 0x100 != 0 {
                     info.first = Some(true);
                 }
-                if info.volume == Some(false) || flags & 0x80 != 0 {
+                if flags & 0x80 != 0 {
+                    if verify_complete {
+                        return Err(invalid("加密文件头无法在不提供密码时确认完整性。"));
+                    }
+                    return Ok(info);
+                }
+                if !verify_complete && info.volume == Some(false) {
                     return Ok(info);
                 }
             }
             if kind == 0x7b {
+                info.end_header = true;
                 info.next = Some(flags & 1 != 0);
                 if flags & 8 != 0 {
                     let start = 7 + if flags & 2 != 0 { 4 } else { 0 };
@@ -300,6 +372,7 @@ fn inspect(path: &Path, format: ArchiveFormat) -> Result<VolumeInfo, RecoveryErr
                         .ok_or_else(|| invalid("结束头卷号被截断。"))?;
                     info.number = Some(u16::from_le_bytes(bytes.try_into().unwrap()) as u64);
                 }
+                info.at_eof = offset.checked_add(size as u64) == Some(length);
                 return Ok(info);
             }
             let mut data_size = if flags & 0x8000 != 0 {

@@ -38,6 +38,7 @@ pub(super) fn seven_zip_password_arg(password: &str) -> OsString {
 pub(super) fn validate_archive_container(
     archive: &Path,
     expected_format: ArchiveFormat,
+    explicit_type: Option<&str>,
     tools: &RecoveryToolPaths,
     cancellation: &CancellationToken,
 ) -> Result<Option<ArchiveExtractionBudget>, RecoveryError> {
@@ -47,9 +48,15 @@ pub(super) fn validate_archive_container(
         OsString::from("-slt"),
         OsString::from("-y"),
         OsString::from("-bd"),
-        OsString::from("-p__arcrecall_probe__"),
-        archive.as_os_str().to_owned(),
     ];
+    if let Some(type_arg) = explicit_type {
+        request.args.push(OsString::from(type_arg));
+    }
+    request.args.extend([
+        OsString::from("-p__arcrecall_probe__"),
+        OsString::from("--"),
+        archive.as_os_str().to_owned(),
+    ]);
     request.current_dir = tools.seven_zip.parent().map(Path::to_path_buf);
     request.timeout = Duration::from_secs(2 * 60);
     request.max_output_bytes = SEVEN_ZIP_LIST_OUTPUT_LIMIT;
@@ -111,6 +118,7 @@ pub(super) fn archive_type_matches(format: ArchiveFormat, detected: &str) -> boo
 pub(super) fn verify_password(
     archive: &Path,
     password: &str,
+    explicit_type: Option<&str>,
     tools: &RecoveryToolPaths,
     cancellation: &CancellationToken,
 ) -> Result<bool, RecoveryError> {
@@ -120,9 +128,15 @@ pub(super) fn verify_password(
         OsString::from("-y"),
         OsString::from("-bd"),
         OsString::from("-bso0"),
-        seven_zip_password_arg(password),
-        archive.as_os_str().to_owned(),
     ];
+    if let Some(type_arg) = explicit_type {
+        request.args.push(OsString::from(type_arg));
+    }
+    request.args.extend([
+        seven_zip_password_arg(password),
+        OsString::from("--"),
+        archive.as_os_str().to_owned(),
+    ]);
     request.max_output_bytes = 1024 * 1024;
     let output = run_checked(&request, cancellation)?;
     if output.success {
@@ -154,6 +168,7 @@ pub(super) fn extract_with_password(
                 &job.archive_path,
                 input.archive_bytes,
                 password,
+                input.seven_zip_type_arg,
                 tools,
                 cancellation,
                 input.disk_budget,
@@ -206,11 +221,14 @@ pub(super) fn extract_preflighted(
         OsString::from("-aou"),
         OsString::from("-bd"),
         OsString::from("-bso0"),
+    ];
+    if let Some(type_arg) = input.seven_zip_type_arg {
+        request.args.push(OsString::from(type_arg));
+    }
+    request.args.extend([
         seven_zip_password_arg(password),
         OsString::from(format!("-o{}", job.output_directory.display())),
-        job.archive_path.as_os_str().to_owned(),
-    ];
-    request.max_output_bytes = 4 * 1024 * 1024;
+    ]);
     if let Some(list) = selection_file {
         request.args.extend([
             "-spd".into(),
@@ -218,6 +236,11 @@ pub(super) fn extract_preflighted(
             OsString::from(format!("-i@{}", list.display())),
         ]);
     }
+    request.args.extend([
+        OsString::from("--"),
+        job.archive_path.as_os_str().to_owned(),
+    ]);
+    request.max_output_bytes = 4 * 1024 * 1024;
     let mut last_check = std::time::Instant::now();
     let mut limit_error = None;
     let output = super::super::runner::run_process_observed(
@@ -323,6 +346,7 @@ fn validate_extraction_budget(
     archive: &Path,
     archive_bytes: u64,
     password: &str,
+    explicit_type: Option<&str>,
     tools: &RecoveryToolPaths,
     cancellation: &CancellationToken,
     disk_budget: &super::TaskDiskBudget,
@@ -333,9 +357,15 @@ fn validate_extraction_budget(
         OsString::from("-slt"),
         OsString::from("-y"),
         OsString::from("-bd"),
-        seven_zip_password_arg(password),
-        archive.as_os_str().to_owned(),
     ];
+    if let Some(type_arg) = explicit_type {
+        request.args.push(OsString::from(type_arg));
+    }
+    request.args.extend([
+        seven_zip_password_arg(password),
+        OsString::from("--"),
+        archive.as_os_str().to_owned(),
+    ]);
     request.current_dir = tools.seven_zip.parent().map(Path::to_path_buf);
     request.timeout = Duration::from_secs(5 * 60);
     request.max_output_bytes = SEVEN_ZIP_LIST_OUTPUT_LIMIT;

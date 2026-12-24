@@ -819,11 +819,11 @@ fn seven_zip_verifies_and_extracts_encrypted_7z_and_zip() {
         create_encrypted_archive(&seven_zip, format_flag, password, &archive, &payload);
 
         assert!(
-            verify_password(&archive, password, &tools, &cancellation).unwrap(),
+            verify_password(&archive, password, None, &tools, &cancellation).unwrap(),
             "{name}: correct password should verify"
         );
         assert!(
-            !verify_password(&archive, "wrong-password", &tools, &cancellation).unwrap(),
+            !verify_password(&archive, "wrong-password", None, &tools, &cancellation).unwrap(),
             "{name}: wrong password must fail"
         );
 
@@ -1109,6 +1109,7 @@ fn seven_zip_container_validation_rejects_pe_with_zip_bytes() {
         validate_archive_container(
             &dll_path,
             ArchiveFormat::Zip,
+            None,
             &tools,
             &CancellationToken::default(),
         ),
@@ -2389,6 +2390,7 @@ fn completed_external_engine_rechecks_long_candidates_with_seven_zip() {
             archive_bytes: fs::metadata(&job.archive_path).unwrap().len(),
             disk_budget: &TaskDiskBudget::default(),
             cached_listing: None,
+            seven_zip_type_arg: Some(format),
         };
         let result = cracking::finish_external_dictionary(
             &input,

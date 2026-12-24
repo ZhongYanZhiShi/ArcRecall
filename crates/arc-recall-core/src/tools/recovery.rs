@@ -20,26 +20,28 @@ pub use checkpoint::{
     list_recovery_checkpoints, recovery_checkpoint_info,
 };
 mod disk_budget;
-pub use disk_budget::{available_space, check_extraction_limits};
+pub use disk_budget::{available_space, check_extraction_limits, same_filesystem_volume};
 mod flatten;
-use disk_budget::TaskDiskBudget;
+pub(super) use disk_budget::TaskDiskBudget;
 mod recursive;
 mod repair;
 pub use repair::create_repaired_archive_copy;
 mod seven_zip;
 mod zipcrypto;
 
+use archive::detect_nested_archive_format;
 #[cfg(test)]
 use archive::{
     MAX_LZ4_DECODED_BYTES, RAR5_SIGNATURE, SEVEN_ZIP_SIGNATURE, ZIP_SIGNATURES, inspect_single_zip,
     lz4_decoded_byte_limit, materialize_volume_with, stage_compact_zip,
 };
 pub use archive::{
-    analyze_archive, detect_archive_format, fingerprint_archive_sha256,
-    fingerprint_archive_sha256_with_cancellation, fingerprint_file_sha256, path_for_display,
+    ScopedStemGroupCache, analyze_archive, analyze_archive_cancellable, detect_archive_format,
+    fingerprint_archive_sha256, fingerprint_archive_sha256_with_cancellation,
+    fingerprint_file_sha256, path_for_display,
 };
-use archive::{
-    detect_nested_archive_format, is_lz4_frame, materialize_lz4_archive, materialize_split_archive,
+pub(super) use archive::{
+    SplitArchiveMaterialization, is_lz4_frame, materialize_lz4_archive, materialize_split_archive,
 };
 pub use cracking::probe_recovery_capabilities;
 #[cfg(test)]
@@ -99,6 +101,18 @@ impl ArchiveFormat {
             Self::Tar => "tar",
             Self::Gzip => "gz",
             Self::Xz => "xz",
+        }
+    }
+
+    pub(crate) const fn seven_zip_type_arg(self) -> &'static str {
+        match self {
+            Self::SevenZip => "-t7z",
+            Self::Zip => "-tzip",
+            Self::Rar3 => "-trar",
+            Self::Rar5 => "-trar5",
+            Self::Tar => "-ttar",
+            Self::Gzip => "-tgzip",
+            Self::Xz => "-txz",
         }
     }
 }
@@ -178,6 +192,57 @@ pub struct ArchiveAnalysis {
     #[serde(skip)]
     pub volume_paths: Vec<PathBuf>,
     pub suggested_output_directory: String,
+}
+
+impl ArchiveAnalysis {
+    /// Positive structural proof that this single-path analysis refers to a
+    /// self-contained standalone archive rather than an unresolved numeric
+    /// byte-split part (e.g. a stemless `archive.001` ZIP split).
+    pub(crate) fn is_confirmed_standalone(&self) -> bool {
+        self.is_confirmed_standalone_cancellable(None)
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn is_confirmed_standalone_cancellable(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<bool, RecoveryError> {
+        if self.volume_paths.len() != 1 {
+            return Ok(false);
+        }
+        match archive::is_confirmed_standalone_archive(
+            Path::new(&self.archive_path),
+            self.format,
+            cancellation,
+        ) {
+            Ok(confirmed) => Ok(confirmed),
+            Err(RecoveryError::Cancelled) => Err(RecoveryError::Cancelled),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Pass an explicit `-t<format>` switch to 7-Zip only for numeric-extension
+    /// files (e.g. `.01`, `.001`) that are positively confirmed as standalone
+    /// single-volume archives, avoiding extra structural scans on ordinary
+    /// filenames while bypassing 7-Zip's `Split` handler on standalone parts.
+    #[cfg(test)]
+    pub(crate) fn seven_zip_single_volume_type_arg(&self) -> Option<&'static str> {
+        self.seven_zip_single_volume_type_arg_cancellable(None)
+            .ok()
+            .flatten()
+    }
+
+    pub(crate) fn seven_zip_single_volume_type_arg_cancellable(
+        &self,
+        cancellation: Option<&CancellationToken>,
+    ) -> Result<Option<&'static str>, RecoveryError> {
+        if !archive::has_numeric_extension(Path::new(&self.archive_path)) {
+            return Ok(None);
+        }
+        Ok(self
+            .is_confirmed_standalone_cancellable(cancellation)?
+            .then(|| self.format.seven_zip_type_arg()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -373,6 +438,7 @@ struct RecoveryInput<'a> {
     archive_bytes: u64,
     disk_budget: &'a TaskDiskBudget,
     cached_listing: Option<&'a seven_zip::CachedArchiveListing>,
+    seven_zip_type_arg: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -556,7 +622,7 @@ fn recover_single_archive(
     report: &mut impl FnMut(RecoveryUpdate),
 ) -> Result<RecoveryResult, RecoveryError> {
     validate_base_job_inputs(job, tools)?;
-    let analysis = analyze_archive(&job.archive_path)?;
+    let analysis = analyze_archive_cancellable(&job.archive_path, Some(cancellation))?;
     let mut workspace = checkpoint::CheckpointWorkspace::open(
         job,
         &analysis,
@@ -612,6 +678,8 @@ fn recover_single_archive_in_workspace(
     processing_job.archive_path = PathBuf::from(&analysis.archive_path);
     let mut archive_bytes = analysis.file_size;
     let mut converter_archive_paths = analysis.volume_paths.clone();
+    let mut explicit_type =
+        analysis.seven_zip_single_volume_type_arg_cancellable(Some(cancellation))?;
     let split_materialization =
         materialize_split_archive(analysis, &job.work_directory, cancellation, disk_budget)?;
 
@@ -647,6 +715,7 @@ fn recover_single_archive_in_workspace(
         .ok_or_else(|| RecoveryError::Message("LZ4 临时归档准备失败。".into()))?;
         converter_archive_paths = vec![processing_job.archive_path.clone()];
         archive_bytes = fs::metadata(&processing_job.archive_path)?.len();
+        explicit_type = Some(analysis.format.seven_zip_type_arg());
     }
 
     let listing_snapshot = seven_zip::CachedArchiveListing::capture(
@@ -660,6 +729,7 @@ fn recover_single_archive_in_workspace(
         validate_archive_container(
             &processing_job.archive_path,
             analysis.format,
+            explicit_type,
             tools,
             cancellation,
         )
@@ -670,6 +740,7 @@ fn recover_single_archive_in_workspace(
         archive_bytes,
         disk_budget,
         cached_listing: cached_listing.as_ref(),
+        seven_zip_type_arg: explicit_type,
     };
     ensure_not_cancelled(cancellation)?;
     report(RecoveryUpdate::stage(
@@ -678,7 +749,13 @@ fn recover_single_archive_in_workspace(
         "正在检查归档是否无需密码。",
     ));
     if timed_operation(RecoveryOperation::Verification, report, |_| {
-        verify_password(&processing_job.archive_path, "", tools, cancellation)
+        verify_password(
+            &processing_job.archive_path,
+            "",
+            explicit_type,
+            tools,
+            cancellation,
+        )
     })? {
         extract_with_password(&processing_input, tools, "", cancellation, report)?;
         return timed_operation(RecoveryOperation::Fingerprint, report, |_| {
@@ -711,7 +788,13 @@ fn recover_single_archive_in_workspace(
             "正在验证手动输入或历史记录中的密码。",
         ));
         if timed_operation(RecoveryOperation::Verification, report, |_| {
-            verify_password(&processing_job.archive_path, password, tools, cancellation)
+            verify_password(
+                &processing_job.archive_path,
+                password,
+                explicit_type,
+                tools,
+                cancellation,
+            )
         })? {
             extract_with_password(&processing_input, tools, password, cancellation, report)?;
             return timed_operation(RecoveryOperation::Fingerprint, report, |_| {
@@ -768,6 +851,7 @@ fn recover_single_archive_in_workspace(
             archive_bytes,
             disk_budget,
             cached_listing: cached_listing.as_ref(),
+            seven_zip_type_arg: explicit_type,
         },
         tools,
         analysis.format,

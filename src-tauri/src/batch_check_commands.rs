@@ -4,7 +4,10 @@ use crate::{
 };
 use arc_recall_core::{
     CancellationToken,
-    tools::{ArchiveActionRequest, analyze_archive, path_for_display, run_archive_action},
+    tools::{
+        ArchiveActionRequest, ScopedStemGroupCache, analyze_archive_cancellable, path_for_display,
+        run_archive_action,
+    },
 };
 use serde::Serialize;
 use std::{
@@ -158,6 +161,7 @@ fn prepare_batch(
 }
 
 fn group_volume_paths(paths: &[String], cancellation: &CancellationToken) -> Vec<BatchCheckItem> {
+    let _stem_cache = ScopedStemGroupCache::enter();
     let mut aliases = HashMap::new();
     let canonical: Vec<_> = paths
         .iter()
@@ -174,7 +178,7 @@ fn group_volume_paths(paths: &[String], cancellation: &CancellationToken) -> Vec
         if aliases.contains_key(&path_key(path)) {
             continue;
         }
-        if let Ok(analysis) = analyze_archive(path) {
+        if let Ok(analysis) = analyze_archive_cancellable(path, Some(cancellation)) {
             let primary = path_for_display(Path::new(&analysis.archive_path));
             aliases.insert(path_key(path), primary.clone());
             aliases.insert(path_key(Path::new(&primary)), primary.clone());
@@ -626,6 +630,7 @@ pub(crate) async fn archive_batch_check_export(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arc_recall_core::tools::analyze_archive;
     use std::fs;
 
     fn batch(paths: &[&str]) -> SharedBatch {

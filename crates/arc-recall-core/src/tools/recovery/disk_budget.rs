@@ -41,7 +41,7 @@ pub fn check_extraction_limits(
 }
 
 /// Shared by root, decoded wrappers and every nested archive in one task.
-pub(super) struct TaskDiskBudget {
+pub(crate) struct TaskDiskBudget {
     max_bytes: u64,
     max_entries: u64,
     bytes: Cell<u64>,
@@ -49,7 +49,7 @@ pub(super) struct TaskDiskBudget {
 }
 
 impl TaskDiskBudget {
-    pub(super) fn new(max_bytes: u64, max_entries: u64) -> Self {
+    pub(crate) fn new(max_bytes: u64, max_entries: u64) -> Self {
         Self {
             max_bytes,
             max_entries,
@@ -58,7 +58,7 @@ impl TaskDiskBudget {
         }
     }
 
-    pub(super) fn remaining(&self) -> (u64, u64) {
+    pub(crate) fn remaining(&self) -> (u64, u64) {
         (
             self.max_bytes.saturating_sub(self.bytes.get()),
             self.max_entries.saturating_sub(self.entries.get()),
@@ -97,9 +97,7 @@ pub(super) fn check_free_space(path: &Path, needed: u64) -> Result<(), RecoveryE
     Ok(())
 }
 
-#[cfg(windows)]
-pub fn available_space(path: &Path) -> io::Result<Option<u64>> {
-    use std::os::windows::ffi::OsStrExt;
+fn nearest_existing_directory(path: &Path) -> io::Result<&Path> {
     let mut existing = path;
     while !existing.exists() {
         existing = existing
@@ -111,6 +109,13 @@ pub fn available_space(path: &Path) -> io::Result<Option<u64>> {
             .parent()
             .ok_or_else(|| io::Error::other("无法定位目标目录"))?;
     }
+    Ok(existing)
+}
+
+#[cfg(windows)]
+pub fn available_space(path: &Path) -> io::Result<Option<u64>> {
+    use std::os::windows::ffi::OsStrExt;
+    let existing = nearest_existing_directory(path)?;
     let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut available = 0;
     // SAFETY: NUL-terminated path and a valid writable u64; other outputs optional.
@@ -131,6 +136,58 @@ pub fn available_space(path: &Path) -> io::Result<Option<u64>> {
 #[cfg(not(windows))]
 pub fn available_space(_path: &Path) -> io::Result<Option<u64>> {
     Ok(None)
+}
+
+#[cfg(windows)]
+fn volume_identity(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    let existing = nearest_existing_directory(path).ok()?;
+    let wide: Vec<u16> = existing.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut mount = vec![0u16; wide.len().saturating_add(260)];
+    // SAFETY: NUL-terminated input path and writable mount buffer with its length in u16s.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW(
+            wide.as_ptr(),
+            mount.as_mut_ptr(),
+            mount.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let mount_len = mount.iter().position(|&c| c == 0).unwrap_or(mount.len());
+    let mut guid = vec![0u16; 64];
+    // SAFETY: NUL-terminated mount point from GetVolumePathNameW and writable 64-u16 buffer.
+    let guid_ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetVolumeNameForVolumeMountPointW(
+            mount.as_ptr(),
+            guid.as_mut_ptr(),
+            guid.len() as u32,
+        )
+    };
+    let chosen = if guid_ok != 0 {
+        let len = guid.iter().position(|&c| c == 0).unwrap_or(guid.len());
+        std::ffi::OsString::from_wide(&guid[..len])
+    } else {
+        std::ffi::OsString::from_wide(&mount[..mount_len])
+    };
+    Some(chosen.to_string_lossy().to_ascii_lowercase())
+}
+
+#[cfg(unix)]
+fn volume_identity(path: &Path) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    let existing = nearest_existing_directory(path).ok()?;
+    Some(fs::metadata(existing).ok()?.dev())
+}
+
+/// Returns whether two paths resolve to the same backing filesystem volume.
+/// Conservatively returns `true` when volume identity cannot be determined.
+pub fn same_filesystem_volume(left: &Path, right: &Path) -> bool {
+    match (volume_identity(left), volume_identity(right)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    }
 }
 
 /// Do not traverse symlinks/reparse points. Stop early at the configured bound.
