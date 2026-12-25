@@ -1,18 +1,14 @@
 use crate::{
     AppState,
+    archive_groups::{group_volume_paths, normalize_archive_paths},
     report_support::{ReportFormat, csv_cell, write_report},
 };
 use arc_recall_core::{
     CancellationToken,
-    tools::{
-        ArchiveActionRequest, ScopedStemGroupCache, analyze_archive_cancellable, path_for_display,
-        run_archive_action,
-    },
+    tools::{ArchiveActionRequest, path_for_display, run_archive_action},
 };
 use serde::Serialize;
 use std::{
-    collections::{HashMap, HashSet},
-    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -70,42 +66,11 @@ pub(crate) struct BatchCheckStatus {
 
 type SharedBatch = Arc<Mutex<Option<BatchCheckStatus>>>;
 
-fn path_key(path: &Path) -> String {
-    let text = path_for_display(path);
-    if cfg!(windows) {
-        text.replace('/', "\\").to_lowercase()
-    } else {
-        text
-    }
-}
-
 fn validate_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
     if paths.is_empty() || paths.len() > MAX_ITEMS {
         return Err("每批请选择 1–200 个归档。".into());
     }
-    let mut seen = HashSet::new();
-    let mut normalized = Vec::new();
-    for path in paths {
-        let path = Path::new(&path);
-        if !path.is_absolute() || path.as_os_str().len() > 32_768 {
-            return Err("归档路径必须是有效的绝对路径。".into());
-        }
-        // Missing files remain items so one unavailable archive cannot reject an entire batch.
-        let mut clean = PathBuf::new();
-        for component in path.components() {
-            match component {
-                Component::CurDir => {}
-                Component::ParentDir => {
-                    clean.pop();
-                }
-                other => clean.push(other.as_os_str()),
-            }
-        }
-        if seen.insert(path_key(&clean)) {
-            normalized.push(path_for_display(&clean));
-        }
-    }
-    Ok(normalized)
+    normalize_archive_paths(paths)
 }
 
 fn prepare_batch(
@@ -158,57 +123,6 @@ fn prepare_batch(
             .map(BatchCheckItem::waiting)
             .collect(),
     })
-}
-
-fn group_volume_paths(paths: &[String], cancellation: &CancellationToken) -> Vec<BatchCheckItem> {
-    let _stem_cache = ScopedStemGroupCache::enter();
-    let mut aliases = HashMap::new();
-    let canonical: Vec<_> = paths
-        .iter()
-        .map(|path| {
-            Path::new(path)
-                .canonicalize()
-                .unwrap_or_else(|_| path.into())
-        })
-        .collect();
-    for path in &canonical {
-        if cancellation.is_cancelled() {
-            break;
-        }
-        if aliases.contains_key(&path_key(path)) {
-            continue;
-        }
-        if let Ok(analysis) = analyze_archive_cancellable(path, Some(cancellation)) {
-            let primary = path_for_display(Path::new(&analysis.archive_path));
-            aliases.insert(path_key(path), primary.clone());
-            aliases.insert(path_key(Path::new(&primary)), primary.clone());
-            for volume in analysis.volume_paths {
-                aliases.insert(path_key(&volume), primary.clone());
-            }
-        }
-    }
-    // Build the alias map first: a later first-volume selection can identify an earlier
-    // secondary-volume selection even if the secondary cannot be analyzed on its own.
-    let mut groups = HashMap::new();
-    let mut items: Vec<BatchCheckItem> = Vec::new();
-    for (source, path) in paths.iter().zip(&canonical) {
-        let primary = aliases
-            .get(&path_key(path))
-            .cloned()
-            .unwrap_or_else(|| path_for_display(path));
-        let index = *groups
-            .entry(path_key(Path::new(&primary)))
-            .or_insert_with(|| {
-                let mut item = BatchCheckItem::waiting(primary);
-                item.source_paths.clear();
-                items.push(item);
-                items.len() - 1
-            });
-        if !items[index].source_paths.contains(source) {
-            items[index].source_paths.push(source.clone());
-        }
-    }
-    items
 }
 
 fn snapshot(shared: &SharedBatch) -> Option<BatchCheckStatus> {
@@ -372,7 +286,13 @@ pub(crate) async fn archive_batch_check_run(
                     .into_iter()
                     .map(|item| item.path)
                     .collect::<Vec<_>>();
-                let items = group_volume_paths(&paths, &_lease.cancellation);
+                let items = group_volume_paths(&paths, &_lease.cancellation)
+                    .into_iter()
+                    .map(|group| BatchCheckItem {
+                        source_paths: group.source_paths,
+                        ..BatchCheckItem::waiting(group.path)
+                    })
+                    .collect();
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())

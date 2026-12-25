@@ -5,6 +5,12 @@ import type {
 } from "./recovery"
 import type { ProcessingOptions } from "./planning"
 
+export type ArchiveGroup = {
+  path: string
+  volumePaths: string[]
+  warning?: string | null
+}
+
 export type QueueItem = {
   id: number
   path: string
@@ -20,10 +26,14 @@ export type QueueItem = {
   options?: QueueOptions
   stamp?: SourceStamp[] | null
   blockedReason?: string | null
+  volumeCount?: number
+  volumeWarning?: string
 }
 export type SourceStamp = { path: string; bytes: number; modifiedNanos: string }
 export type QueueSnapshot = {
   currentItemId?: number
+  /** A single-file run leaves other waiting entries untouched. */
+  onlyItemId?: number
   items: QueueItem[]
   running: boolean
   stopping: boolean
@@ -147,6 +157,11 @@ export function createRecoveryQueue(api: QueueApi) {
       paused: snapshot.paused && items.some((item) => eligible(item)),
     })
   }
+  const checkCapacity = (additions: number) => {
+    if (snapshot.running) throw new Error("请先停止批次后再添加文件。")
+    if (snapshot.items.length + additions > 200)
+      throw new Error("单个批次最多 200 个归档，请分批添加。")
+  }
   const stop = async () => {
     if (!snapshot.running || snapshot.cancelling) return
     const cancellingTaskId = activeTaskId
@@ -188,6 +203,9 @@ export function createRecoveryQueue(api: QueueApi) {
       publish({
         items: items.map((item) => ({
           ...item,
+          ...(item.stamp && !item.blockedReason && item.stamp.length > 1
+            ? { volumeCount: item.stamp.length }
+            : {}),
           task: null,
           error: null,
           state:
@@ -198,14 +216,12 @@ export function createRecoveryQueue(api: QueueApi) {
       })
     },
     enqueue(paths: readonly string[], options?: QueueOptions) {
-      if (snapshot.running) throw new Error("请先停止批次后再添加文件。")
       const all = uniqueArchivePaths([
         ...snapshot.items.map((item) => item.path),
         ...paths,
       ])
-      if (all.length > 200)
-        throw new Error("单个批次最多 200 个归档，请分批添加。")
       const additions = all.slice(snapshot.items.length)
+      checkCapacity(additions.length)
       const requestedKeys = uniqueArchivePaths(paths).map(archivePathKey)
       const retryKeys = options ? requestedKeys : []
       publish({
@@ -236,6 +252,59 @@ export function createRecoveryQueue(api: QueueApi) {
       return snapshot.items
         .filter((item) => requestedKeys.includes(archivePathKey(item.path)))
         .map((item) => item.id)
+    },
+    enqueueGroups(groups: readonly ArchiveGroup[], options?: QueueOptions) {
+      if (!groups.length) return { added: 0, repaired: 0 }
+      const existing = snapshot.items.map((item) => item.path)
+      const additions = newScannedArchivePaths(existing, groups)
+      checkCapacity(additions.length)
+
+      const claimedPaths = new Set(existing.map(archivePathKey))
+      const byMember = new Map<string, ArchiveGroup>()
+      for (const group of groups) {
+        byMember.set(archivePathKey(group.path), group)
+        for (const path of group.volumePaths) {
+          byMember.set(archivePathKey(path), group)
+        }
+      }
+      // Reimporting after supplying missing volumes refreshes the diagnosis
+      // without resetting a waiting entry's order, identity or preset.
+      let repaired = 0
+      const withGroup = (item: QueueItem) => {
+        if (!eligible(item)) return item
+        const group = byMember.get(archivePathKey(item.path))
+        if (!group) return item
+        const primary = archivePathKey(group.path)
+        const path =
+          item.stamp || claimedPaths.has(primary) ? item.path : group.path
+        claimedPaths.add(primary)
+        if (item.volumeWarning && !group.warning && group.volumePaths.length)
+          repaired++
+        return mergeChanged(item, {
+          path,
+          volumeWarning: group.warning ?? undefined,
+          volumeCount:
+            !group.warning && group.volumePaths.length > 1
+              ? group.volumePaths.length
+              : undefined,
+        })
+      }
+      const items = [
+        ...snapshot.items,
+        ...additions.map((path): QueueItem => ({
+          id: ++sequence,
+          path,
+          state: "waiting",
+          task: null,
+          error: null,
+          options,
+        })),
+      ]
+      publish({
+        items: items.map(withGroup),
+        ...(additions.length ? { error: null } : {}),
+      })
+      return { added: additions.length, repaired }
     },
     remove(id: number) {
       removeMany([id])
@@ -322,6 +391,7 @@ export function createRecoveryQueue(api: QueueApi) {
         return
       publish({
         running: true,
+        onlyItemId,
         stopping: false,
         cancelling: false,
         paused: false,
@@ -351,6 +421,7 @@ export function createRecoveryQueue(api: QueueApi) {
             item.id,
             {
               state: "analyzing",
+              volumeWarning: undefined,
               task: null,
               error: null,
               options: itemOptions,
@@ -402,7 +473,12 @@ export function createRecoveryQueue(api: QueueApi) {
               avoidOutputCollision: true,
             })
             activeTaskId = task.taskId
-            patch(item.id, { state: "running", task })
+            patch(item.id, {
+              state: "running",
+              task,
+              volumeCount:
+                analysis.volumeCount > 1 ? analysis.volumeCount : undefined,
+            })
             if (snapshot.stopping) await stop()
             while (task.running) {
               await api.wait()
@@ -453,6 +529,7 @@ export function createRecoveryQueue(api: QueueApi) {
         stopError = null
         publish({
           running: false,
+          onlyItemId: undefined,
           stopping: false,
           cancelling: false,
           pauseRequested: false,

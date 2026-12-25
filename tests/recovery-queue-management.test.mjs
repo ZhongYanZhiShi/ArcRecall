@@ -61,6 +61,82 @@ test("普通路径和系统返回的 Windows 扩展路径在队列中按同一�
   )
 })
 
+test("按实际卷组合并，保留首次导入顺序和已有任务选项，整组只解压一次", async () => {
+  const starts = []
+  const queue = createRecoveryQueue(
+    api({
+      start: async ({ archivePath }) => {
+        starts.push(archivePath)
+        return finished(archivePath)
+      },
+    })
+  )
+  const parts = ["001", "002", "003"].map((n) => "C:/资料/分卷.7z." + n)
+  const group = { path: parts[0], volumePaths: parts }
+  const separate = { path: "D:/资料/分卷.7z.001", volumePaths: [] }
+  assert.equal(queue.enqueueGroups([group, separate]).added, 2)
+  const [first] = queue.getSnapshot().items
+  assert.equal(first.volumeCount, 3)
+  queue.applyProcessingOptions([first.id], preset)
+  assert.equal(queue.enqueueGroups([group]).added, 0)
+  assert.equal(
+    queue.getSnapshot().items[0].options.outputDirectory,
+    preset.outputDirectory
+  )
+  await queue.start({})
+  assert.deepEqual(starts, [parts[0], separate.path])
+  assert.equal(queue.enqueueGroups([group]).added, 0)
+  assert.equal(queue.getSnapshot().items[0].state, "success")
+})
+
+test("补齐首卷后再次导入会刷新等待项并保留已应用的预设", () => {
+  const queue = createRecoveryQueue(api())
+  const parts = ["001", "002", "003"].map((n) => "C:/资料/补卷.7z." + n)
+  const warning = "缺少补卷.7z.001"
+  assert.equal(
+    queue.enqueueGroups([
+      { path: parts[1], volumePaths: parts.slice(1), warning },
+    ]).added,
+    1
+  )
+  const [incomplete] = queue.getSnapshot().items
+  assert.equal(incomplete.volumeWarning, warning)
+  assert.equal(incomplete.volumeCount, undefined)
+  queue.applyProcessingOptions([incomplete.id], preset)
+  assert.deepEqual(
+    queue.enqueueGroups([{ path: parts[0], volumePaths: parts }]),
+    { added: 0, repaired: 1 }
+  )
+  const [complete] = queue.getSnapshot().items
+  assert.equal(complete.id, incomplete.id)
+  assert.equal(complete.path, parts[0])
+  assert.equal(complete.volumeCount, 3)
+  assert.equal(complete.volumeWarning, undefined)
+  assert.equal(complete.options.outputDirectory, preset.outputDirectory)
+})
+
+test("旧队列已有后续卷时不重复入队，200 项上限按归档数量计算", () => {
+  const queue = createRecoveryQueue(api())
+  const parts = Array.from(
+    { length: 250 },
+    (_, i) => "C:/文档/分卷.7z." + String(i + 1).padStart(3, "0")
+  )
+  const group = { path: parts[0], volumePaths: parts }
+  queue.enqueue(["C:/文档/分卷.7z.002"])
+  assert.equal(queue.enqueueGroups([group]).added, 0)
+  queue.clear()
+  queue.enqueue(
+    Array.from({ length: 199 }, (_, i) => "C:/文档/普通" + i + ".zip")
+  )
+  assert.equal(queue.enqueueGroups([group]).added, 1)
+  assert.equal(queue.getSnapshot().items.length, 200)
+  assert.throws(
+    () => queue.enqueueGroups([{ path: "C:/其他.zip", volumePaths: [] }]),
+    /200/
+  )
+  assert.equal(queue.getSnapshot().items.length, 200)
+})
+
 test("等待项调序保留任务身份和完成项位置，批量移除只影响所选项目", () => {
   const queue = createRecoveryQueue(api())
   queue.restore([
@@ -290,9 +366,11 @@ test("最后一项完成和仅处理指定项完成时不会因暂停安排留�
     const queue = createRecoveryQueue(api({ analyze: () => pending.promise }))
     const [id] = queue.enqueue(only ? ["第一.zip", "第二.zip"] : ["第一.zip"])
     const run = queue.start({}, only ? id : undefined)
+    assert.equal(queue.getSnapshot().onlyItemId, only ? id : undefined)
     queue.pauseAfterCurrent()
     pending.resolve(analysis("第一.zip"))
     await run
+    assert.equal(queue.getSnapshot().onlyItemId, undefined)
     assert.equal(queue.getSnapshot().paused, false)
     assert.equal(queue.getSnapshot().pauseRequested, false)
     assert.deepEqual(

@@ -1,4 +1,6 @@
 mod archive_diagnostics;
+mod archive_groups;
+use archive_groups::archive_group_paths;
 mod duplicate_commands;
 use duplicate_commands::*;
 mod archive_preview_commands;
@@ -530,6 +532,7 @@ pub fn run() {
             background::background_exit,
             background::background_status,
             archive_volume_diagnostics,
+            archive_group_paths,
             archive_duplicates_check,
             archive_duplicates_cancel,
             archive_space_preflight,
