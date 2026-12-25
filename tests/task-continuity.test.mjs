@@ -22,7 +22,16 @@ test("资源管理器重复轮询在写入、确认各失败一次后仅加入�
         if (command === "recovery_queue_load")
           return { version: 1, enabled: true, items: [] }
         if (command === "desktop_launch_list")
-          return [{ id: "1", action: "queue", path: "C:/资料.zip" }]
+          return [{ id: "1", action: "queue", path: "C:/分卷归档.7z.002" }]
+        if (command === "archive_group_paths") {
+          assert.deepEqual(args.paths, ["C:/分卷归档.7z.002"])
+          return [
+            {
+              path: "C:/分卷归档.7z.001",
+              volumePaths: ["C:/分卷归档.7z.001", "C:/分卷归档.7z.002"],
+            },
+          ]
+        }
         if (command === "recovery_queue_save") {
           if (++writes === 1) throw Error("暂时无法写入")
           stored = structuredClone(args.items)
@@ -48,7 +57,7 @@ test("资源管理器重复轮询在写入、确认各失败一次后仅加入�
   assert.equal(harness.notifications.length, 0)
   assert.deepEqual(
     stored.map((item) => item.path),
-    ["C:/资料.zip"]
+    ["C:/分卷归档.7z.001"]
   )
   recoveryQueue.clear()
   await poll()

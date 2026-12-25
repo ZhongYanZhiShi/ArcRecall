@@ -1,5 +1,6 @@
 "use client"
 import * as React from "react"
+import { FolderSearch } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -93,13 +94,11 @@ export function FolderScanImport({
         throw new Error("请先在解压选项中选择自定义输出目录。")
       if (!recoveryQueueJournal.getSnapshot().ready)
         throw new Error("队列尚未就绪，请稍后重试。")
-      const current = recoveryQueue.getSnapshot().items.map((item) => item.path)
-      const additions = newScannedArchivePaths(
-        current,
-        result?.entries.filter((entry) => selected.has(entry.path)) ?? []
+      const { added } = recoveryQueue.enqueueGroups(
+        result?.entries.filter((entry) => selected.has(entry.path)) ?? [],
+        options
       )
-      if (!additions.length) throw new Error("所选归档均已在队列中。")
-      recoveryQueue.enqueue(additions, options)
+      if (!added) throw new Error("所选归档均已在队列中。")
       setSelected(new Set())
       try {
         await recoveryQueueJournal.flush()
@@ -109,7 +108,7 @@ export function FolderScanImport({
         )
         return
       }
-      toast.success(`已加入 ${additions.length} 个归档，请确认队列后开始。`)
+      toast.success(`已加入 ${added} 个归档，请确认队列后开始。`)
       setOpen(false)
     } catch (e) {
       setError(String(e))
@@ -126,6 +125,7 @@ export function FolderScanImport({
         disabled={disabled}
         onClick={() => setOpen(true)}
       >
+        <FolderSearch data-icon="inline-start" />
         扫描文件夹
       </Button>
       <Sheet

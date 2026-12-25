@@ -1,5 +1,6 @@
 "use client"
 import * as React from "react"
+import { SlidersHorizontal } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -74,6 +75,7 @@ export function ProcessingPresets({
           void perform(async () => setRows(await listPresets()))
         }}
       >
+        <SlidersHorizontal data-icon="inline-start" />
         处理预设
       </Button>
       <Sheet

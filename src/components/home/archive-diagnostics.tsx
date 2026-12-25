@@ -1,5 +1,6 @@
 "use client"
 import * as React from "react"
+import { Layers, HardDrive } from "lucide-react"
 import { invoke } from "@tauri-apps/api/core"
 import { Button } from "@/components/ui/button"
 import {
@@ -9,7 +10,7 @@ import {
   SheetTitle,
   SheetDescription,
 } from "@/components/ui/sheet"
-import { formatFileSize } from "./recovery-view-utils"
+import { archiveNameFromPath, formatFileSize } from "./recovery-view-utils"
 type Diagnosis = {
   existing: string[]
   missing: string[]
@@ -81,6 +82,7 @@ export function ArchiveDiagnostics({
           disabled={disabled || busy}
           onClick={() => void run("volumes")}
         >
+          <Layers data-icon="inline-start" />
           分卷诊断／补卷重试
         </Button>
         {output && (
@@ -90,6 +92,7 @@ export function ArchiveDiagnostics({
             disabled={disabled || busy}
             onClick={() => void run("space")}
           >
+            <HardDrive data-icon="inline-start" />
             检查解压空间
           </Button>
         )}
@@ -110,27 +113,34 @@ export function ArchiveDiagnostics({
             {diagnosis && (
               <>
                 <h3 className="font-medium">
-                  找到的卷（{diagnosis.existing.length}）
-                </h3>
-                <ul className="max-h-52 overflow-auto">
-                  {diagnosis.existing.map((p) => (
-                    <li key={p} className="break-all">
-                      {p}
-                    </li>
-                  ))}
-                </ul>
-                <h3 className="font-medium">
                   缺失卷（{diagnosis.missing.length}）
                 </h3>
                 {diagnosis.missing.length ? (
-                  <ul className="max-h-40 overflow-auto text-destructive">
-                    {diagnosis.missing.map((p) => (
-                      <li key={p}>{p}</li>
-                    ))}
-                  </ul>
+                  <>
+                    <ul className="max-h-40 overflow-auto break-all text-destructive">
+                      {diagnosis.missing.map((p) => (
+                        <li key={p}>{p}</li>
+                      ))}
+                    </ul>
+                    <p className="text-muted-foreground">
+                      将缺失的分卷放回同一文件夹，再点击「补齐后重新检测」。
+                    </p>
+                  </>
                 ) : (
-                  <p>未发现编号缺口；不代表整包完整。</p>
+                  <p className="text-muted-foreground">
+                    未发现编号缺口，文件内容仍需校验。
+                  </p>
                 )}
+                <h3 className="font-medium">
+                  找到的卷（{diagnosis.existing.length}）
+                </h3>
+                <ul className="max-h-52 overflow-auto break-all">
+                  {diagnosis.existing.map((p) => (
+                    <li key={p} title={p}>
+                      {archiveNameFromPath(p)}
+                    </li>
+                  ))}
+                </ul>
                 {diagnosis.analysisError && (
                   <p className="text-destructive">
                     归档识别：{diagnosis.analysisError}
@@ -141,7 +151,7 @@ export function ArchiveDiagnostics({
                     {w}
                   </p>
                 ))}
-                <div className="flex gap-2">
+                <div className="flex flex-wrap gap-2">
                   <Button
                     variant="outline"
                     disabled={busy || disabled}

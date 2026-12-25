@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { History } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
   Sheet,
@@ -58,6 +59,7 @@ export function RecoveryCheckpoints({
           void refresh()
         }}
       >
+        <History data-icon="inline-start" />
         继续密码恢复
       </Button>
       <Sheet

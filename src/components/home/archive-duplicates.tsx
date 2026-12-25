@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { CopyCheck } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import {
@@ -19,11 +20,13 @@ import { openOutputDirectory } from "@/lib/recovery"
 
 export function ArchiveDuplicates({
   paths,
+  compact = false,
   disabled,
   onBusyChange,
   onRemove,
 }: {
   paths: string[]
+  compact?: boolean
   disabled: boolean
   onBusyChange?: (busy: boolean) => void
   onRemove?: (path: string) => void
@@ -62,12 +65,15 @@ export function ArchiveDuplicates({
   return (
     <>
       <Button
-        variant="outline"
-        size="sm"
+        variant={compact ? "ghost" : "outline"}
+        size={compact ? "xs" : "sm"}
+        hidden={compact && !paths.length}
+        aria-label="检查重复归档"
         disabled={disabled || busy || !paths.length}
         onClick={() => void run()}
       >
-        检查重复归档
+        {!compact && <CopyCheck data-icon="inline-start" />}
+        {compact ? "检查重复" : "检查重复归档"}
       </Button>
       <Sheet
         open={open}

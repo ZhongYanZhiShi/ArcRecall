@@ -59,14 +59,15 @@ export function QueuePresetApply({
     <>
       <Button
         size="xs"
-        variant="outline"
+        variant="ghost"
+        aria-label="为所选等待项应用预设"
         disabled={disabled || busy || ids.length === 0}
         onClick={() => {
           setOpen(true)
           void perform(async () => setRows(await listPresets()))
         }}
       >
-        为所选等待项应用预设
+        应用预设
       </Button>
       <Sheet open={open} onOpenChange={(next) => !busy && setOpen(next)}>
         <SheetContent className="overflow-y-auto">

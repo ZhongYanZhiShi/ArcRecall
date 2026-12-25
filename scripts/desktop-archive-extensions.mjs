@@ -69,13 +69,18 @@ export async function verifyArchiveExtensions({
       dirname(result.outputPath),
       volumes.find((v) => v.endsWith(".002"))
     )
-    await rename(middle, middle + ".missing")
-    const missing = await invoke("archive_volume_diagnostics", {
-      path: result.outputPath,
-    })
-    assert.ok(missing.missing.some((name) => name.endsWith(".002")))
-    assert.equal(missing.recognizable, false)
-    await rename(middle + ".missing", middle)
+    // A suffix on .002 is still a valid volume name. Move it out of the set.
+    const held = join(work, `暂存中间卷-${format}.bin`)
+    await rename(middle, held)
+    try {
+      const missing = await invoke("archive_volume_diagnostics", {
+        path: result.outputPath,
+      })
+      assert.ok(missing.missing.some((name) => name.endsWith(".002")))
+      assert.equal(missing.recognizable, false)
+    } finally {
+      await rename(held, middle)
+    }
     assert.equal(
       (await invoke("archive_volume_diagnostics", { path: result.outputPath }))
         .recognizable,
@@ -280,11 +285,23 @@ export async function verifyArchiveExtensions({
       ).toBeVisible()
     }
   }
+  // The selected volume is already queued. Removing the waiting entry
+  // restores the independent single-archive controls.
+  const extractQueue = page.getByRole("region", {
+    name: "批次队列",
+    exact: true,
+  })
+  await expect(extractQueue.getByRole("listitem")).toHaveCount(1)
+  await expect(extractQueue.getByText("共 3 卷", { exact: true })).toBeVisible()
+  await expect(page.getByText("已在队列中", { exact: true })).toBeVisible()
+  await extractQueue.getByRole("button", { name: /^移除 分卷归档/ }).click()
+  await expect(extractQueue).toBeHidden()
   // The diagnostic retry starts a fresh native task with the current password.
   await page.getByRole("button", { name: "打开解压选项" }).click()
   await page.getByRole("switch", { name: "完成后打开输出文件夹" }).uncheck()
   await page.keyboard.press("Escape")
   await page.getByLabel("已知密码（可选）", { exact: true }).fill(password)
+  await page.getByRole("button", { name: "更多工具", exact: true }).click()
   await page
     .getByRole("button", { name: "分卷诊断／补卷重试", exact: true })
     .click()

@@ -69,6 +69,27 @@ test("断点继续防止重复启动，失败保留列表且删除需明确确�
   harness.hide()
 })
 
+test("分卷摘要说明所选卷和实际首卷，单卷保持简洁", () => {
+  const { archiveSummary } = sourceHarness({}).load(
+    "src/components/home/recovery-view-utils.ts"
+  )
+  const group = {
+    fileName: "资料包.7z.001",
+    format: "sevenZip",
+    formatLabel: "7z",
+    fileSize: 4096,
+    volumeCount: 3,
+  }
+  const summary = archiveSummary(group, "中文目录/资料包.7z.002")
+  assert.match(summary, /共 3 卷 · 已从 \.002 定位到首卷 \.001/)
+  assert.match(
+    archiveSummary(group, "中文目录/资料包.7Z.003 (1)"),
+    /已从 \.003 定位到首卷 \.001/
+  )
+  assert.match(archiveSummary(group, group.fileName), /共 3 卷$/)
+  assert.doesNotMatch(archiveSummary({ ...group, volumeCount: 1 }, null), /卷/)
+})
+
 test("解压收尾显示保存进度，成功后直接展示记录写入警告", () => {
   const utilities = sourceHarness({}).load(
     "src/components/home/recovery-view-utils.ts"
@@ -581,7 +602,24 @@ test("批次接收全部拖入和粘贴路径，恢复启动期间拒绝并发�
   const archivePicker = deferred()
   const outputPicker = deferred()
   const analyzed = []
+  const parts = ["001", "002", "003"].map((n) => "C:\\资料\\分卷.7z." + n)
+  const imports = []
+  let batchSelection
   const harness = sourceHarness({
+    "@tauri-apps/api/core": {
+      invoke: async (command, args) => {
+        if (command === "recovery_queue_load")
+          return { version: 1, enabled: false, items: [] }
+        if (command === "archive_group_paths") {
+          imports.push(args.paths)
+          if (args.paths.every((path) => parts.includes(path))) {
+            return [{ path: parts[0], volumePaths: parts }]
+          }
+          return args.paths.map((path) => ({ path, volumePaths: [path] }))
+        }
+        throw Error(command)
+      },
+    },
     "@tauri-apps/api/webview": {
       getCurrentWebview: () => ({
         onDragDropEvent: async (fn) => {
@@ -599,6 +637,7 @@ test("批次接收全部拖入和粘贴路径，恢复启动期间拒绝并发�
       pickArchivePath: () => archivePicker.promise,
       pickOutputDirectory: () => outputPicker.promise,
       pickArchivePaths: async () => {
+        if (batchSelection) return batchSelection
         throw new Error("archive picker unavailable")
       },
       openOutputDirectory: async () => {
@@ -639,6 +678,7 @@ test("批次接收全部拖入和粘贴路径，恢复启动期间拒绝并发�
   drop({
     payload: { type: "drop", paths: ["C:\\batch-a.zip", "C:\\batch-b.zip"] },
   })
+  await settle()
   assert.equal(recoveryQueue.getSnapshot().items.length, 2)
   assert.equal(analyzed.length, 0)
   recoveryQueue.clear()
@@ -649,7 +689,38 @@ test("批次接收全部拖入和粘贴路径，恢复启动期间拒绝并发�
     },
     preventDefault: () => {},
   })
+  await settle()
   assert.equal(recoveryQueue.getSnapshot().items.length, 2)
+  assert.deepEqual(imports[1], ["C:\\batch-a.zip", "C:\\batch-b.zip"])
+  recoveryQueue.clear()
+  drop({ payload: { type: "drop", paths: [...parts].reverse() } })
+  await settle()
+  const [group] = recoveryQueue.getSnapshot().items
+  assert.equal(recoveryQueue.getSnapshot().items.length, 1)
+  assert.equal(group.path, parts[0])
+  assert.equal(group.volumeCount, 3)
+  assert.match(
+    harness.notifications.at(-1).message,
+    /3 个分卷已合并为 1 个任务/
+  )
+  paste({
+    target: null,
+    clipboardData: { getData: () => parts.slice(1).join("\r\n") },
+    preventDefault: () => {},
+  })
+  await settle()
+  assert.deepEqual(recoveryQueue.getSnapshot().items, [group])
+  assert.match(harness.notifications.at(-1).message, /已在队列/)
+  batchSelection = [parts[1]]
+  await harness.render(ExtractPage, props).props.handlePickBatch()
+  batchSelection = null
+  assert.deepEqual(imports.slice(2), [
+    [...parts].reverse(),
+    parts.slice(1),
+    [parts[1]],
+  ])
+  assert.deepEqual(recoveryQueue.getSnapshot().items, [group])
+  assert.equal(analyzed.length, 0)
   recoveryQueue.clear()
   drop({ payload: { type: "drop", paths: ["C:\\A.7z"] } })
   await settle()

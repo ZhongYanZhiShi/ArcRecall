@@ -395,8 +395,74 @@ html.byte.light {
 .byte-archive-actions {
   align-self: center;
 }
-.byte-archive-help {
+.byte-archive-toolbar {
   grid-column: 1 / -1;
+  min-width: 0;
+  container-type: inline-size;
+}
+.byte-archive-tool-row,
+.byte-archive-tool-row > div,
+.byte-archive-extra:not([hidden]),
+.byte-archive-extra > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.byte-archive-tool-row > div + div::before {
+  content: "";
+  height: 16px;
+  margin-inline: 6px;
+  border-inline-start: 1px solid var(--border);
+}
+.byte-archive-extra:not([hidden]) {
+  margin-top: 6px;
+  padding-block: 4px;
+  background: var(--muted);
+}
+.byte .byte-archive-toolbar [data-slot="button"] {
+  height: 34px;
+  padding-inline: 10px;
+  gap: 6px;
+  border-width: 0;
+  font-size: 13px;
+  background: transparent;
+}
+.byte .byte-archive-toolbar [data-slot="button"] svg {
+  width: 15px;
+  height: 15px;
+  color: var(--muted-foreground);
+}
+.byte
+  .byte-archive-toolbar
+  [data-slot="button"]:is(:hover, :focus-visible, [aria-expanded="true"]):not(
+    :disabled
+  ) {
+  color: var(--primary);
+  background: var(--accent);
+}
+.byte
+  .byte-archive-toolbar
+  [data-slot="button"]:is(:hover, :focus-visible, [aria-expanded="true"])
+  svg {
+  color: inherit;
+}
+.byte-archive-toolbar [aria-expanded="true"] [data-icon="inline-end"] {
+  transform: rotate(180deg);
+}
+@container (max-width: 570px) {
+  .byte .byte-archive-toolbar [data-slot="button"] {
+    padding-inline: 6px;
+    gap: 4px;
+  }
+  .byte-archive-tool-row > div + div::before {
+    display: none;
+  }
+}
+@container (max-width: 490px) {
+  .byte-archive-tool-row > div:first-child {
+    flex-basis: 100%;
+  }
 }
 
 .byte [data-workbench="extract"] [data-slot="workbench-page-content"] > * {
@@ -455,18 +521,65 @@ html.byte.light {
   background: transparent;
 }
 .byte [aria-label="批次队列"] > ol {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
   padding: 0;
   overscroll-behavior-y: contain;
 }
 .byte [aria-label="批次队列"] > ol > li {
   margin: 0;
-  flex: 1 1 220px;
-  border: 1px solid var(--border);
+  flex-wrap: nowrap;
+  border-bottom: 1px solid var(--border);
   border-radius: 0;
   background: var(--background);
+}
+.byte [aria-label="批次队列"] > ol > li[aria-current] {
+  background: var(--muted);
+  box-shadow: inset 2px 0 var(--primary);
+}
+.byte [data-workbench="extract"] [data-settled="false"] {
+  margin-top: 20px;
+  padding-top: 16px;
+  min-width: 0;
+  container-type: inline-size;
+  & > ol {
+    border-top: 1px solid var(--border);
+    max-height: clamp(160px, 36vh, 440px);
+  }
+  & > ol > li {
+    gap: 4px;
+    padding: 12px 4px 12px 10px;
+  }
+  & > ol > li > :first-child {
+    margin-right: 8px;
+  }
+  & .byte-queue-selection {
+    padding: 6px;
+    background: var(--muted);
+  }
+  & .byte-queue-selection [data-slot="button"] {
+    height: 28px;
+  }
+  @container (max-width: 364px) {
+    & > ol > li:has(.byte-queue-cancel) {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
+      row-gap: 0;
+      & > :first-child,
+      & > div {
+        grid-row: 1 / 3;
+      }
+      & .byte-queue-cancel {
+        grid-column: 3 / -1;
+        justify-self: end;
+        height: 24px;
+      }
+      & .byte-queue-cancel:has(+ button) {
+        grid-column: 4;
+      }
+      & .byte-queue-cancel + button {
+        grid-area: 2 / 3;
+      }
+    }
+  }
 }
 
 .byte-compress-stage {
@@ -770,7 +883,9 @@ html.byte.light {
   padding-top: 24px;
   gap: 20px;
 }
-.byte-extract-stage[data-has-archive="false"] [data-slot="button"] {
+.byte-extract-stage[data-has-archive="false"]
+  [data-slot="card-content"]
+  [data-slot="button"] {
   min-height: 46px;
   padding-inline: 22px;
   font-size: 14px;
@@ -779,8 +894,7 @@ html.byte.light {
   font-size: 14px;
   text-align: left;
 }
-.byte-archive-actions[hidden],
-.byte-archive-help[hidden] {
+.byte-archive-actions[hidden] {
   display: none;
 }
 .byte-option-item {
@@ -806,10 +920,6 @@ html.byte.light {
 }
 .byte-archive-heading [data-phase="exhausted"] {
   color: var(--warning);
-}
-.byte .byte-archive-help {
-  border: 0;
-  padding-top: 0;
 }
 .byte .byte-recovery-flow {
   gap: 12px;
@@ -875,7 +985,9 @@ html.byte.light {
   .byte
     [data-workbench="extract"]
     [data-slot="workbench-page-content"]
-    > :not([data-slot="workbench-page-header"]):not([aria-label="批次队列"]) {
+    > :where(
+      :not([data-slot="workbench-page-header"], [aria-label="批次队列"])
+    ) {
     width: 100%;
     max-width: min(860px, calc(100% - 360px));
   }
@@ -932,12 +1044,6 @@ html.byte.light {
   [data-workbench="extract"][data-task-active="true"]
   [aria-label="打开解压选项"] {
   order: 20;
-}
-.byte
-  [data-workbench="extract"][data-task-active="true"]
-  .byte-archive-help
-  > p {
-  display: none;
 }
 .byte [data-workbench="extract"][data-task-active="true"] .byte-layer {
   padding-block: 12px;
@@ -1106,6 +1212,10 @@ html.byte.light {
     & .byte-result-body {
       min-height: 0;
       overflow-y: auto;
+      scroll-padding-block: 8px;
+    }
+    & .byte-recovery-flow {
+      margin-top: 4px;
     }
     & .byte-result-body > *,
     & .byte-result-actions {
@@ -1328,10 +1438,6 @@ html.byte.light {
     border-bottom: 1px solid var(--border);
     color: var(--muted-foreground);
   }
-  & > ol > li[aria-current] {
-    background: var(--muted);
-    box-shadow: inset 2px 0 var(--primary);
-  }
   & li > div [data-slot="button"] {
     width: 100%;
   }
@@ -1339,13 +1445,18 @@ html.byte.light {
     color: var(--foreground);
   }
 }
+/* Keep queue operations beside the file they affect, clear of the byte field. */
 @media (min-width: 620px) {
   .byte-app[data-active-page="extract"]:has(
+      [data-settled="false"],
       [data-task-success="true"] [data-settled="true"]
     )
     .byte-stream-right {
     display: none;
   }
+  .byte
+    [data-workbench="extract"]
+    [data-slot="workbench-page-content"]:has(> [data-settled="false"]),
   .byte
     [data-workbench="extract"][data-task-success="true"]
     [data-slot="workbench-page-content"]:has(> [data-settled="true"]) {
@@ -1368,7 +1479,7 @@ html.byte.light {
       min-width: 0;
       max-width: none;
     }
-    & > [data-settled="true"] {
+    & > [data-settled] {
       grid-column: 2;
       grid-row: 1 / -2;
       display: flex;
@@ -1380,16 +1491,19 @@ html.byte.light {
       border-left: 1px solid var(--border);
       /* Only the controls contribute to row sizing. Scroll the remaining space. */
       & > ol {
-        contain: size;
-        flex: 1;
         min-height: 0;
         max-height: none;
         overflow-anchor: none;
       }
     }
+    & > [data-settled="true"] > ol {
+      contain: size;
+      flex: 1;
+    }
     & > [aria-label="打开解压选项"] {
       grid-column: 1 / -1;
       grid-row: -2 / -1;
+      margin-top: 0;
       border-bottom: 0;
       padding-block: 16px 0;
     }
@@ -1400,7 +1514,7 @@ html.byte.light {
     }
     @media (max-height: 600px), (max-width: 959px) {
       grid-template-rows: repeat(6, max-content) minmax(6px, 1fr) max-content;
-      & > [data-settled="true"] {
+      & > [data-settled] {
         margin-bottom: 8px;
         padding-left: 10px;
         & > div:first-child > p {
@@ -1414,7 +1528,7 @@ html.byte.light {
           font-size: 12px;
           padding-inline: 2px;
         }
-        & li > [data-slot="button"] {
+        &[data-settled="true"] li > [data-slot="button"] {
           width: 28px;
         }
         & [data-slot="badge"] {
@@ -1441,6 +1555,107 @@ html.byte.light {
       }
       & .byte-queue-stats {
         display: block;
+      }
+    }
+    &:has(> [data-settled="false"]) {
+      grid-template-columns: minmax(0, 1fr) max(360px, 36%);
+      column-gap: clamp(24px, 3vw, 52px);
+      padding-block: clamp(18px, 4vh, 48px) 20px;
+      & .byte-extract-stage {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      & .byte-archive-heading .byte-lead {
+        font-size: clamp(24px, 2.5vw, 38px);
+      }
+      & .byte-archive-heading [data-slot="card-description"]:empty {
+        display: none;
+      }
+      & .byte-result-metrics {
+        grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(
+            max-content,
+            1fr
+          );
+        & > div:last-child dd {
+          white-space: nowrap;
+        }
+      }
+      & > [data-settled="false"] {
+        overflow-y: auto;
+        & > ol {
+          min-height: 64px;
+        }
+      }
+      @media (max-width: 1140px) {
+        & .byte-extract-stage[data-has-archive="true"] > [data-slot="card"] {
+          grid-template-columns: minmax(0, 1fr);
+        }
+      }
+      @media (max-height: 720px) {
+        /* Give the result its own scroll area before it pushes the queue off screen. */
+        &:has(> .byte-extract-stage + .byte-recovery-flow) {
+          grid-template-rows: max-content minmax(144px, 1fr) repeat(
+              6,
+              max-content
+            );
+          & > .byte-recovery-flow {
+            min-height: 0;
+            overflow-y: auto;
+          }
+        }
+      }
+      @media (max-width: 959px), (max-height: 600px) {
+        padding: 10px 16px;
+        column-gap: 12px;
+        grid-template-columns: minmax(0, 1fr) clamp(280px, 42vw, 340px);
+        & .byte-extract-stage[data-has-archive="false"] {
+          padding: 0;
+          gap: 12px;
+          & .byte-lead {
+            font-size: 28px;
+          }
+          & [data-slot="card-description"] {
+            margin-top: 6px;
+          }
+          & [data-slot="card-content"] {
+            padding-top: 0;
+            gap: 10px;
+          }
+          & [data-slot="button"] {
+            min-height: 32px;
+            padding-inline: 8px;
+            font-size: 12px;
+          }
+        }
+        & .byte-layer {
+          grid-template-columns: 32px 48px minmax(0, 1fr) 48px;
+          gap: 6px;
+          padding-block: 8px;
+        }
+        & .byte-result-metrics {
+          & > div {
+            padding: 4px;
+          }
+          & dd {
+            font-size: 15px;
+          }
+        }
+        & .byte-queue-footer {
+          margin-top: 8px;
+          gap: 4px;
+        }
+        & .byte-queue-selection {
+          padding: 2px;
+        }
+        & .byte-queue-selection [data-slot="button"] {
+          height: 24px;
+          padding-inline: 6px;
+        }
+        & [aria-label="批次队列"] [data-slot="button"] {
+          padding-inline: 6px;
+        }
+        & .byte-archive-actions [data-slot="button"] {
+          font-size: 12px;
+        }
       }
     }
   }

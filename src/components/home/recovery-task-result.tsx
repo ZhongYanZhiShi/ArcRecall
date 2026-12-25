@@ -51,6 +51,8 @@ export function RecoveryTaskResult({
   rootRef,
   analysis,
   task,
+  detailsOpen,
+  onDetailsOpenChange,
   showPassword,
   passwordCopied,
   onTogglePassword,
@@ -65,6 +67,8 @@ export function RecoveryTaskResult({
   analysis?: ArchiveAnalysis | null
   rootRef?: React.Ref<HTMLDivElement>
   task: RecoveryTaskStatus
+  detailsOpen: boolean
+  onDetailsOpenChange: (open: boolean) => void
   showPassword: boolean
   passwordCopied: boolean
   onTogglePassword: () => void
@@ -191,6 +195,8 @@ export function RecoveryTaskResult({
   const processDetails = (
     <RecoveryProcessDetails
       compact={finished}
+      open={detailsOpen}
+      onOpenChange={onDetailsOpenChange}
       analysis={analysis}
       key={`details:${task.taskId}`}
       task={task}
@@ -356,7 +362,7 @@ export function RecoveryTaskResult({
                 {recoveryHint}
               </p>
               {!archiveContainerFailure ? (
-                <>
+                <div className="flex flex-wrap gap-2">
                   <Button
                     type="button"
                     size="xs"
@@ -374,7 +380,7 @@ export function RecoveryTaskResult({
                   >
                     检查引擎
                   </Button>
-                </>
+                </div>
               ) : null}
             </div>
           ) : null}
@@ -439,18 +445,21 @@ function taskRecoveryHint(task: RecoveryTaskStatus): string | null {
 
 function RecoveryProcessDetails({
   compact,
+  open,
+  onOpenChange,
   analysis,
   task,
   onOpenDirectory,
   onRetryArchives,
 }: {
   compact: boolean
+  open: boolean
+  onOpenChange: (open: boolean) => void
   analysis?: ArchiveAnalysis | null
   task: RecoveryTaskStatus
   onOpenDirectory: (path: string) => void
   onRetryArchives?: (paths: string[]) => void
 }) {
-  const [open, setOpen] = React.useState(false)
   const [selection, setSelection] = React.useState<string[]>([])
   const retryPaths = [
     ...new Set([
@@ -461,58 +470,60 @@ function RecoveryProcessDetails({
   const selectedPaths = selection.filter((path) => retryPaths.includes(path))
   const events = task.events ?? []
 
-  if (
-    !(compact && task.archiveTree?.length) &&
-    events.length === 0 &&
-    !task.completedArchivePaths?.length &&
-    !task.pendingArchivePaths?.length &&
-    !task.skippedArchivePaths?.length
-  ) {
-    return null
-  }
-
+  const hasProcess = Boolean(
+    task.phase === "failed" ||
+    (compact && task.archiveTree?.length) ||
+    events.length ||
+    task.completedArchivePaths?.length ||
+    retryPaths.length
+  )
   const latest = events[0]
 
   return (
     <>
-      <div
-        className={
-          compact
-            ? undefined
-            : "mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
-        }
-      >
-        {!compact && (
-          <>
-            <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
-            <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
-              {task.completed
-                ? "查看扫描记录、目录与引擎详情"
-                : latest
-                  ? `最近：${recoveryStageLabel(latest.phase, latest.engine)} · ${formatCompactElapsed(latest.elapsedMs)}`
-                  : "查看已完成和待处理归档"}
-            </p>
-          </>
-        )}
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="h-8 shrink-0 rounded-md px-2 text-xs"
-          onClick={() => setOpen(true)}
+      {hasProcess && (
+        <div
+          className={
+            compact
+              ? undefined
+              : "mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+          }
         >
-          {compact && <ListTree data-icon="inline-start" />}
-          详细过程
-          {events.length > 0 && (
-            <Badge variant="secondary" className="font-normal tabular-nums">
-              {events.length}
-            </Badge>
+          {!compact && (
+            <>
+              <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
+              <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
+                {task.phase === "failed"
+                  ? "查看失败原因与处理记录"
+                  : task.completed
+                    ? "查看扫描记录、目录与引擎详情"
+                    : latest
+                      ? `最近：${recoveryStageLabel(latest.phase, latest.engine)} · ${formatCompactElapsed(latest.elapsedMs)}`
+                      : "查看已完成和待处理归档"}
+              </p>
+            </>
           )}
-          <ChevronRight data-icon="inline-end" />
-        </Button>
-      </div>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className="h-8 shrink-0 rounded-md px-2 text-xs"
+            aria-haspopup="dialog"
+            onClick={() => onOpenChange(true)}
+          >
+            {compact && <ListTree data-icon="inline-start" />}
+            详细过程
+            {events.length > 0 && (
+              <Badge variant="secondary" className="font-normal tabular-nums">
+                {events.length}
+              </Badge>
+            )}
+            <ChevronRight data-icon="inline-end" />
+          </Button>
+        </div>
+      )}
 
-      <Sheet open={open} onOpenChange={setOpen}>
+      <Sheet open={open} onOpenChange={onOpenChange}>
         <SheetContent
           side="right"
           className="workbench-details-panel gap-0 p-0"
@@ -521,7 +532,13 @@ function RecoveryProcessDetails({
             <div className="flex flex-wrap items-center gap-2">
               <SheetTitle>解压与扫描详细过程</SheetTitle>
               <Badge
-                variant={task.running ? "default" : "secondary"}
+                variant={
+                  task.phase === "failed"
+                    ? "destructive"
+                    : task.running
+                      ? "default"
+                      : "secondary"
+                }
                 className="font-normal"
               >
                 {task.running
@@ -531,8 +548,11 @@ function RecoveryProcessDetails({
                     : RECOVERY_PHASE_LABELS[task.phase]}
               </Badge>
             </div>
-            <SheetDescription className="text-xs leading-relaxed">
-              最新事件置顶，保留最近 {events.length} 条；连续扫描进度合并显示。
+            <SheetDescription
+              className="truncate text-sm text-foreground"
+              title={pathForDisplay(task.archivePath)}
+            >
+              {archiveNameFromPath(task.archivePath)}
             </SheetDescription>
             <div className="flex flex-wrap gap-1.5 pt-1">
               <Badge variant="outline" className="font-normal">
@@ -548,7 +568,12 @@ function RecoveryProcessDetails({
           </SheetHeader>
 
           <ScrollArea className="min-h-0 flex-1 px-3 py-2">
-            <p className="border-b border-border py-3 text-xs leading-relaxed text-muted-foreground">
+            <p
+              className={cn(
+                "border-b border-border py-3 text-sm leading-relaxed wrap-anywhere",
+                task.phase === "failed" && "text-destructive"
+              )}
+            >
               {task.message}
             </p>
             {compact && task.archiveTree?.length ? (
@@ -694,6 +719,11 @@ function RecoveryProcessDetails({
                 ) : null}
               </div>
             ) : null}
+            <p className="pt-3 text-xs text-muted-foreground">
+              {events.length
+                ? `最近 ${events.length} 条记录，最新事件在前。`
+                : "暂无过程记录"}
+            </p>
             <ol aria-label="解密事件时间线">
               {events.map((event, index) => {
                 const current = task.running && index === 0
@@ -770,7 +800,7 @@ function RecoveryProcessDetails({
                   onClick={() => {
                     onRetryArchives?.(selectedPaths)
                     setSelection([])
-                    setOpen(false)
+                    onOpenChange(false)
                   }}
                 >
                   加入重试队列（{selectedPaths.length}）

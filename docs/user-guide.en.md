@@ -12,6 +12,12 @@ New to ArcRecall? Start with the [quick start](../README.en.md#quick-start).
 
 ## Scanning and volumes
 
+### Add multiple archives
+
+Drop several files on the extraction page, choose **Add batch**, or press `Ctrl + V` to paste one path per line. ArcRecall lists each volume set once, with its first volume and part count. The queue follows the order in which each set first appears. Identically named archives in different folders remain separate. Each set counts as one of the 200 archives allowed per batch.
+
+Adding a queued archive again preserves the original task and its settings. After supplying missing volumes, add the set again to refresh its waiting entry. When the archive in the preview is already waiting, start extraction from the queue. To extract it separately, remove its waiting entry first.
+
 ### Import a folder
 
 1. Choose **Scan folder** on the extraction page and decide whether to include subfolders. Scanning detects archives by content, skips links and junctions, and groups volumes into one entry.
@@ -22,9 +28,11 @@ A scan checks up to 20,000 entries, collects up to 1,000 archives, descends up t
 
 ### Retry after adding missing volumes
 
-Open **Volume diagnostics** to review nearby parts, numbering gaps and naming errors. Add missing parts to the same folder, recheck, then retry with the current options. A name collision creates a new output folder.
+Under the file name, choose **More tools** and then **Volume diagnostics** to review nearby parts, numbering gaps and naming errors. If the archive cannot be identified, the diagnostic button appears beside the error. Add missing parts to the same folder, recheck, then retry with the current options. A name collision creates a new output folder.
 
-Supported patterns include numbered parts, ZIP `.z01`, RAR `.partN.rar` and `.r00`. Run an integrity check even if the sequence looks complete.
+Keep all numbered 7z parts in one folder and select any volume, including `.7z.002`. ArcRecall finds the first volume and displays the part count. If a part is missing, the message names it. For example, if the folder contains only `data.7z.001` and `data.7z.003`, add `data.7z.002`. If the first volume is missing, restore it and recheck so ArcRecall can also check for missing parts at the end.
+
+Other supported patterns include ZIP `.z01`, RAR `.partN.rar` and `.r00`. Run an integrity check even if the sequence looks complete.
 
 RAR import accepts any volume and groups the complete set for scanning, previews, fingerprints and repaired copies. Consistent disguised suffixes work when `.partN` numbering is retained. Headers and numbering detect missing, duplicate, swapped or corrupt volumes; encrypted headers require a correct password and a whole-archive integrity check. Completely anonymous RAR volumes cannot be ordered automatically.
 
@@ -133,9 +141,14 @@ Local `recovery-checkpoints` storage contains candidate passwords and possibly e
 
 ### Reorder, pause or stop a batch
 
-While idle or paused, move waiting items up or down, remove selected items, or apply a preset. Presets preserve session passwords and recalculate output locations.
+While idle or paused, use the arrows to reorder waiting items. Select files to remove them, check integrity or apply a preset to waiting items. Presets preserve session passwords and recalculate output locations. **Starting or resuming the batch processes all eligible waiting items, including unselected ones.**
 
-**Pause after current item** allows the active archive to finish before stopping scheduling; resume when ready or cancel the pause request. **Stop batch** requests cancellation. If the native task has yet to start, the item stays queued. During the saving stage, the current result is finalized and remaining items stay queued.
+Click **Details** beside a file to see its status, any error message and the processing log. Press Esc to return to the queue. Once all files succeed, click a filename to switch results. Expand **More tools** after processing to find presets and folder scanning.
+
+- **Cancel current item** cancels that file and continues with the next one.
+- **Pause after current item** lets the current archive finish and keeps the others queued. You can cancel the pause request or resume after the pause.
+- **Stop batch** requests cancellation and keeps waiting items queued. If the native task has yet to start, the current item stays queued. During the saving stage, the current result is finalized.
+- **Cancel task** appears for a single file or the last item in a batch.
 
 Optional queue memory preserves ordering and processing options, but never passwords or engine progress; restarting still requires manual execution.
 

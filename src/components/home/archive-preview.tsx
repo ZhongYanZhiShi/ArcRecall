@@ -1,6 +1,7 @@
 "use client"
 
 import * as React from "react"
+import { FileSearch } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Checkbox } from "@/components/ui/checkbox"
@@ -161,6 +162,7 @@ export function ArchivePreviewButton({
         disabled={disabled || busy}
         onClick={() => void load()}
       >
+        <FileSearch data-icon="inline-start" />
         预览内容
       </Button>
       <Sheet

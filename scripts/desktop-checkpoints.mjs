@@ -107,6 +107,7 @@ export async function verifyCheckpointRestart({
   const failure = await invoke("recovery_status")
   assert.equal(failure.success, false)
   assert.match(failure.message, /内容已经改变/)
+  await page.getByText("更多工具", { exact: true }).click()
   await expect(
     page.getByRole("button", { name: "继续密码恢复", exact: true })
   ).toBeEnabled()

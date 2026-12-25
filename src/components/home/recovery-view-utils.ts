@@ -1,4 +1,5 @@
 import type {
+  ArchiveAnalysis,
   RecoveryCapabilities,
   RecoveryComputeMode,
   RecoveryPhase,
@@ -182,6 +183,23 @@ export function formatCompactElapsed(elapsedMs: number): string {
 export function archiveNameFromPath(path: string): string {
   const displayPath = pathForDisplay(path)
   return displayPath.split(/[\\/]/).filter(Boolean).at(-1) ?? displayPath
+}
+
+export function archiveSummary(
+  analysis: ArchiveAnalysis,
+  selectedPath: string | null
+): string {
+  const summary = `${analysis.formatLabel} · ${formatFileSize(analysis.fileSize)}`
+  if (analysis.volumeCount <= 1) return summary
+  const volumes = `${summary} · 共 ${analysis.volumeCount} 卷`
+  if (analysis.format !== "sevenZip" || !selectedPath) return volumes
+
+  const number = (name: string) => name.match(/\.7z(\.\d{2,})/i)?.[1]
+  const selected = number(archiveNameFromPath(selectedPath))
+  const first = number(analysis.fileName)
+  return selected && first && selected !== first
+    ? `${volumes} · 已从 ${selected} 定位到首卷 ${first}`
+    : volumes
 }
 
 export function pathForDisplay(path: string): string {

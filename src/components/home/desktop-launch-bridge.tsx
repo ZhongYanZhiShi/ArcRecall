@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core"
 import { toast } from "sonner"
 import { isDesktopRuntime } from "@/lib/runtime"
 import {
+  enqueueArchiveFiles,
   recoveryQueue,
   recoveryQueueJournal,
 } from "@/lib/recovery-queue-session"
@@ -28,7 +29,15 @@ export function DesktopLaunchBridge({
     nav.current = onOpenExtract
   }, [onOpenExtract])
   const handled = React.useRef(new Set<string>())
-  const queued = React.useRef(new Map<string, "saving" | "saved">())
+  const queued = React.useRef(
+    new Map<
+      string,
+      {
+        saved: boolean
+        result: Awaited<ReturnType<typeof enqueueArchiveFiles>>
+      }
+    >()
+  )
   React.useEffect(() => {
     if (!isDesktopRuntime()) return
     let busy = false,
@@ -52,7 +61,8 @@ export function DesktopLaunchBridge({
           if (request.action === "focus") {
             await ack()
           } else if (request.action === "queue") {
-            if (!queued.current.has(request.id)) {
+            let entry = queued.current.get(request.id)
+            if (!entry) {
               const memory = recoveryQueueJournal.getSnapshot()
               if (
                 recoveryQueue.getSnapshot().running ||
@@ -60,12 +70,13 @@ export function DesktopLaunchBridge({
                 memory.failure === "load"
               )
                 continue
-              recoveryQueue.enqueue([request.path])
-              queued.current.set(request.id, "saving")
+              const result = await enqueueArchiveFiles([request.path])
+              entry = { result, saved: false }
+              queued.current.set(request.id, entry)
             }
-            if (queued.current.get(request.id) === "saving") {
+            if (!entry.saved) {
               await recoveryQueueJournal.flush()
-              queued.current.set(request.id, "saved")
+              entry.saved = true
             }
             if (!active) return
             await invoke("desktop_launch_ack", { id: request.id })
@@ -73,7 +84,12 @@ export function DesktopLaunchBridge({
             queued.current.delete(request.id)
             setError("")
             nav.current()
-            toast.success("已从资源管理器加入解压队列。")
+            if (entry.result.incomplete)
+              toast.warning("归档缺卷，请查看解压队列。")
+            else if (entry.result.repaired)
+              toast.success("分卷已补齐，已更新原有等待项。")
+            else if (!entry.result.added) toast.info("该归档已在解压队列中。")
+            else toast.success("已从资源管理器加入解压队列。")
           } else if (request.action === "check") {
             if (check) continue
             setCheck(request)

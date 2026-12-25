@@ -72,9 +72,10 @@ export async function verifyNativeRetries({
   const continued = await latest()
   await verifyOutput(continued, await readFile(join(root, "归档内容.txt")))
   await nav("解压")
+  await expect(page.getByText("暂无待处理任务", { exact: true })).toBeVisible()
   await expect(
-    page.getByRole("button", { name: "暂无待处理任务" })
-  ).toBeDisabled()
+    page.getByRole("button", { name: /^(按顺序处理|继续处理)/ })
+  ).toHaveCount(0)
   assert.equal(await count("recovery_start"), 1)
   assert.equal((await journal()).items[0].id, before.items[0].id)
   assert.equal(continued.archivePath, before.items[1].path)

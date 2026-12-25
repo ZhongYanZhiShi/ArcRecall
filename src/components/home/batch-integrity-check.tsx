@@ -33,12 +33,14 @@ const LABELS: Record<IntegrityState, string> = {
 
 export function BatchIntegrityCheck({
   paths,
+  compact = false,
   initiallyOpen = false,
   disabled,
   onSelectPassed,
   onBusyChange,
 }: {
   paths: string[]
+  compact?: boolean
   initiallyOpen?: boolean
   disabled: boolean
   onSelectPassed?: (paths: string[]) => void
@@ -171,8 +173,9 @@ export function BatchIntegrityCheck({
   return (
     <>
       <Button
-        size="sm"
-        variant="outline"
+        size={compact ? "xs" : "sm"}
+        variant={compact ? "ghost" : "outline"}
+        aria-label="批量检查完整性"
         disabled={disabled || !paths.length || paths.length > 200}
         onClick={() => {
           if (JSON.stringify(paths) !== JSON.stringify(batchPaths)) {
@@ -185,7 +188,7 @@ export function BatchIntegrityCheck({
           setOpen(true)
         }}
       >
-        批量检查完整性
+        {compact ? "检查完整性" : "批量检查完整性"}
       </Button>
       <Sheet
         open={open}

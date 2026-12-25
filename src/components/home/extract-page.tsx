@@ -29,8 +29,9 @@ import {
   type RecoveryTaskStatus,
   type RecoveryCheckpoint,
 } from "@/lib/recovery"
-import { uniqueArchivePaths } from "@/lib/recovery-queue"
+import { archivePathKey, uniqueArchivePaths } from "@/lib/recovery-queue"
 import {
+  enqueueArchiveFiles,
   recoveryQueue,
   recoveryQueueJournal,
 } from "@/lib/recovery-queue-session"
@@ -102,6 +103,7 @@ export function ExtractPage({
   const [selectedQueueItemId, setSelectedQueueItemId] = React.useState<
     number | null
   >(null)
+  const [detailsTaskId, setDetailsTaskId] = React.useState<string | null>(null)
   const [passwordCopied, setPasswordCopied] = React.useState(false)
   const [reattachedTaskId, setReattachedTaskId] = React.useState<string | null>(
     null
@@ -148,10 +150,23 @@ export function ExtractPage({
     onStreamActivityChange?.(streamActivity)
     return () => onStreamActivityChange?.("idle")
   }, [streamActivity, onStreamActivityChange])
-  const selectedTask = queue.items.find(
-    (item) => item.id === selectedQueueItemId
+  // A batch can move to the next file while the user is reading the previous log.
+  const selectedTask = queue.items.find((item) =>
+    detailsTaskId === null
+      ? item.id === selectedQueueItemId
+      : item.task?.taskId === detailsTaskId
   )?.task
   const task = selectedTask ?? activeTask
+  const previewKey = !task && analysis && archivePathKey(analysis.archivePath)
+  const queuedPreview = previewKey
+    ? queue.items.find(
+        (item) =>
+          item.state === "waiting" &&
+          !item.blockedReason &&
+          archivePathKey(item.path) === previewKey
+      )
+    : undefined
+  const detailsOpen = Boolean(task && detailsTaskId === task.taskId)
   const showRecoveredPassword = Boolean(task && passwordTaskId === task.taskId)
   const setShowRecoveredPassword: React.Dispatch<
     React.SetStateAction<boolean>
@@ -176,6 +191,7 @@ export function ExtractPage({
       recoveryQueue.getSnapshot().running,
     [runningRef]
   )
+  const queuePanelRef = React.useRef<HTMLElement>(null)
   const taskResultRef = React.useRef<HTMLDivElement>(null)
   const revealedTaskId = React.useRef<string | null>(null)
 
@@ -259,6 +275,49 @@ export function ExtractPage({
     [isInputLocked, setTask]
   )
 
+  const addBatch = React.useCallback(
+    async (paths: readonly string[]) => {
+      if (!paths.length || isInputLocked()) return
+      operationBusy.current = true
+      setBusy(true)
+      try {
+        const { added, merged, skipped, repaired, incomplete } =
+          await enqueueArchiveFiles(paths)
+        if (!added && !skipped && !repaired) return
+        if (incomplete) {
+          toast.warning(`${incomplete} 个归档缺卷，请查看队列中的文件名`, {
+            id: "extract-action",
+          })
+        } else if (repaired) {
+          toast.success(`${repaired} 个归档已补齐分卷`, {
+            id: "extract-action",
+            description: added ? `另加入 ${added} 个任务` : "已更新原有等待项",
+          })
+        } else if (!added) {
+          toast.info("所选归档已在队列中", { id: "extract-action" })
+        } else {
+          const message =
+            merged && added === 1 && !skipped
+              ? `${merged + 1} 个分卷已合并为 1 个任务`
+              : `已加入 ${added} 个任务${merged ? "，同组分卷已合并" : ""}`
+          toast.success(message, {
+            id: "extract-action",
+            description: skipped
+              ? `已跳过队列中已有的 ${skipped} 个归档`
+              : undefined,
+          })
+        }
+        queuePanelRef.current?.scrollIntoView({ block: "nearest" })
+      } catch (reason) {
+        notifyExtractError(reason)
+      } finally {
+        operationBusy.current = false
+        setBusy(false)
+      }
+    },
+    [isInputLocked]
+  )
+
   React.useEffect(() => {
     if (!isDesktopRuntime()) {
       return
@@ -280,11 +339,7 @@ export function ExtractPage({
           setDragOver(false)
           const paths = uniqueArchivePaths(event.payload.paths)
           if (paths.length > 1) {
-            try {
-              recoveryQueue.enqueue(paths)
-            } catch (reason) {
-              notifyExtractError(reason)
-            }
+            void addBatch(paths)
           } else if (paths[0]) {
             void selectArchivePath(paths[0])
           }
@@ -306,7 +361,7 @@ export function ExtractPage({
       disposed = true
       unlisten?.()
     }
-  }, [isInputLocked, selectArchivePath])
+  }, [addBatch, isInputLocked, selectArchivePath])
 
   React.useEffect(() => {
     const handlePaste = (event: ClipboardEvent) => {
@@ -322,13 +377,7 @@ export function ExtractPage({
         isDesktopRuntime()
       ) {
         event.preventDefault()
-        if (!isInputLocked()) {
-          try {
-            recoveryQueue.enqueue(paths)
-          } catch (reason) {
-            notifyExtractError(reason)
-          }
-        }
+        void addBatch(paths)
         return
       }
       const path = paths[0] ?? ""
@@ -339,13 +388,15 @@ export function ExtractPage({
     }
     window.addEventListener("paste", handlePaste)
     return () => window.removeEventListener("paste", handlePaste)
-  }, [isInputLocked, selectArchivePath])
+  }, [addBatch, selectArchivePath])
 
   React.useEffect(() => {
     if (!task?.completed || revealedTaskId.current === task.taskId) {
       return
     }
     revealedTaskId.current = task.taskId
+    // The details sheet owns focus until the user returns to the queue.
+    if (detailsOpen) return
     const frame = requestAnimationFrame(() => {
       const result = taskResultRef.current
       if (!result) {
@@ -361,7 +412,7 @@ export function ExtractPage({
       })
     })
     return () => cancelAnimationFrame(frame)
-  }, [task?.completed, task?.taskId])
+  }, [task?.completed, task?.taskId, detailsOpen])
 
   React.useEffect(() => {
     if (
@@ -675,8 +726,7 @@ export function ExtractPage({
   const handlePickBatch = async () => {
     if (isInputLocked()) return
     try {
-      const paths = await pickArchivePaths()
-      if (!isInputLocked()) recoveryQueue.enqueue(paths)
+      await addBatch(await pickArchivePaths())
     } catch (reason) {
       notifyExtractError(reason)
     }
@@ -728,14 +778,25 @@ export function ExtractPage({
   }
   const planningDisabled =
     busy || running || queue.running || !journal.ready || computeModeBusy
+  const cancelling = Boolean(
+    activeTask?.running && cancellingTaskId === activeTask.taskId
+  )
   return (
     <ExtractPageView
+      queueRunning={queue.running}
+      archiveQueued={Boolean(queuedPreview)}
+      detailsOpen={detailsOpen}
+      onDetailsOpenChange={(open) =>
+        setDetailsTaskId(open && task ? task.taskId : null)
+      }
+      checkpointTool={
+        <RecoveryCheckpoints
+          disabled={planningDisabled}
+          onResume={handleResumeCheckpoint}
+        />
+      }
       workflowTools={
         <>
-          <RecoveryCheckpoints
-            disabled={planningDisabled}
-            onResume={handleResumeCheckpoint}
-          />
           <ProcessingPresets
             value={processingOptions}
             disabled={planningDisabled}
@@ -773,6 +834,7 @@ export function ExtractPage({
       optionsOpen={optionsOpen}
       setOptionsOpen={setOptionsOpen}
       analysis={analysis}
+      selectedArchivePath={diagnosticPath}
       knownPassword={knownPassword}
       setKnownPassword={setKnownPassword}
       showKnownPassword={showKnownPassword}
@@ -821,19 +883,28 @@ export function ExtractPage({
       queueContent={
         <>
           <RecoveryQueuePanel
+            ref={queuePanelRef}
             queue={queue}
+            memoryEnabled={journal.enabled}
             viewedTaskId={task?.taskId}
+            previewedItemId={queuedPreview?.id}
             knownPassword={knownPassword}
             onPasswordChange={setKnownPassword}
             disabled={busy || !journal.ready || (running && !queue.running)}
             onStart={handleStartBatch}
-            onView={(id) => {
+            cancellingTask={cancelling}
+            onCancelTask={handleCancel}
+            onView={(id, mode) => {
               const item = queue.items.find((candidate) => candidate.id === id)
               if (item?.task) {
                 setAnalysis(null)
-                setSelectedQueueItemId(id)
+                setSelectedQueueItemId(
+                  queue.running && id === queue.currentItemId ? null : id
+                )
                 setPasswordTaskId(null)
                 setPasswordCopied(false)
+                setDetailsTaskId(mode === "details" ? item.task.taskId : null)
+                if (mode === "details") return
                 requestAnimationFrame(() => {
                   taskResultRef.current?.focus({ preventScroll: true })
                   taskResultRef.current?.scrollIntoView({ block: "nearest" })
@@ -849,9 +920,7 @@ export function ExtractPage({
       handleStart={handleStart}
       savingRecord={activeTask?.phase === "savingRecord"}
       handleCancel={handleCancel}
-      cancelling={Boolean(
-        activeTask?.running && cancellingTaskId === activeTask.taskId
-      )}
+      cancelling={cancelling}
       handleCopyPassword={handleCopyPassword}
       onOpenOutput={handleOpenOutput}
       onOpenDirectory={handleOpenDirectory}
