@@ -95,11 +95,20 @@ fn server(
                 }
                 Err(error) => panic!("{error}"),
             };
+            // Windows can inherit the listener's nonblocking mode. Wait for
+            // the request on this connection while keeping accept bounded.
+            stream.set_nonblocking(false).unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
             let mut request = [0; 4096];
-            let length = stream.read(&mut request).unwrap();
+            let mut length = 0;
+            while !request[..length].windows(4).any(|part| part == b"\r\n\r\n") {
+                assert!(length < request.len(), "fixture request headers too large");
+                let count = stream.read(&mut request[length..]).unwrap();
+                assert_ne!(count, 0, "connection closed before request headers");
+                length += count;
+            }
             let body = if request[..length].starts_with(b"GET /installer ") {
                 payload.as_slice()
             } else {

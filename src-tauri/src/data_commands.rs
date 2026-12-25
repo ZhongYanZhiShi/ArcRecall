@@ -711,8 +711,6 @@ mod tests {
             let workspace = state.recovery_session.directory().to_path_buf();
             drop(cache_guard);
             // A completed batch exposes its terminal status before final persistence.
-            // For a single action the tiny real archive completes within the deadline.
-            std::thread::sleep(Duration::from_millis(500));
             if batch {
                 while serde_json::to_value(state.batch_check.lock().unwrap().as_ref().unwrap())
                     .unwrap()["running"]
@@ -721,6 +719,14 @@ mod tests {
                     assert!(Instant::now() < deadline);
                     std::thread::sleep(Duration::from_millis(5));
                 }
+            } else {
+                // Single actions have no terminal status until the guard is
+                // released. Allow the worker to create its workspace first.
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            while std::fs::read_dir(&workspace).unwrap().count() > 1 {
+                assert!(Instant::now() < deadline, "worker cleanup timed out");
+                std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(
                 std::fs::read_dir(&workspace).unwrap().count(),
