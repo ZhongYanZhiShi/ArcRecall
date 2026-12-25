@@ -77,11 +77,30 @@ async function setup(page, overrides = {}) {
           state.desktopSettings.contextMenu = args.enabled
           return { ...state.desktopSettings }
         }
-        if (command === "app_update_status") return { ...state.status }
+        if (command === "plugin:opener|open_url") state.openedUrl = args.url
+        if (command === "app_update_status") {
+          const snapshot = { ...state.status }
+          if (state.holdStatus) {
+            state.holdStatus = false
+            await new Promise((resolve) => {
+              state.finishStatus = resolve
+            })
+          }
+          return snapshot
+        }
         if (command === "app_update_check") {
+          if (state.status.holdCheck)
+            await new Promise((resolve) => {
+              state.finishCheck = resolve
+            })
           if (state.failCheck) {
+            state.status.phase = "error"
             state.status.error = "网络暂时不可用"
             throw new Error(state.status.error)
+          }
+          if (args.reason === "manual") {
+            state.status.error = null
+            state.status.phase = "current"
           }
           return
         }
@@ -109,7 +128,8 @@ async function setup(page, overrides = {}) {
           if (kind === "logMaxDiskMib")
             state.settings.logging.maxDiskMib = value
           else if (kind === "logLevel") state.settings.logging.level = value
-          else if (kind === "autoUpdate") state.settings.autoUpdate = value
+          else if (kind === "autoUpdate")
+            state.status.autoUpdate = state.settings.autoUpdate = value
           else state.settings.recovery[kind] = value
           return structuredClone(state.settings)
         }
@@ -259,10 +279,12 @@ test("未知下载大小不伪造进度，下载失败可原地重试", async ({
       error: "连接已断开",
     })
   })
-  await expect(panel.getByRole("button", { name: "重新下载" })).toBeVisible({
-    timeout: 10000,
-  })
-  await panel.getByRole("button", { name: "重新下载" }).click()
+  await expect(panel.getByRole("button", { name: "重新尝试下载" })).toBeVisible(
+    {
+      timeout: 10000,
+    }
+  )
+  await panel.getByRole("button", { name: "重新尝试下载" }).click()
   await expect(
     panel.getByRole("button", { name: "安装并重启", exact: true })
   ).toBeEnabled()
@@ -280,7 +302,7 @@ test("后台检查失败不弹错误通知，主动检查失败就地反馈", as
   })
   await page
     .locator('[data-slot="popover-content"]')
-    .getByRole("button", { name: "重新检查" })
+    .getByRole("button", { name: "重新尝试" })
     .click()
   await expect(
     page.locator('[data-sonner-toast][data-type="error"]')
@@ -399,7 +421,7 @@ for (const width of [1280, 390]) {
     const panel = page.getByRole("tabpanel", { name: "常规", exact: true })
     await expect(panel.getByText("应用更新", { exact: true })).toBeVisible()
     await expect(page.getByRole("dialog")).toHaveCount(0)
-    await panel.getByRole("button", { name: "下载更新", exact: true }).click()
+    await panel.getByRole("button", { name: "立即更新", exact: true }).click()
     await expect(
       panel.getByRole("button", { name: "安装并重启", exact: true })
     ).toBeEnabled()
@@ -424,6 +446,88 @@ for (const width of [1280, 390]) {
   })
 }
 
+async function openUpdates(page, overrides) {
+  await setup(page, overrides)
+  await page.getByRole("button", { name: "设置", exact: true }).click()
+  await page.getByRole("tab", { name: "常规", exact: true }).click()
+  return page
+    .locator('[data-slot="card"]')
+    .filter({ has: page.locator("#auto-update") })
+}
+
+for (const phase of ["checking", "downloading"]) {
+  test(`更新任务进行中仍可关闭自动下载（${phase}）`, async ({ page }) => {
+    const panel = await openUpdates(page, {
+      phase,
+      holdCheck: true,
+      downloadedBytes: 512,
+    })
+    await page.waitForFunction(() => !!window.updateTest.finishCheck)
+    const toggle = panel.getByRole("switch")
+    await expect(toggle).toBeChecked()
+    await toggle.click()
+    await expect(toggle).not.toBeChecked()
+    if (phase === "downloading")
+      await expect(panel).toContainText("当前下载会继续")
+    await page.evaluate(() => window.updateTest.finishCheck())
+    await expect(toggle).not.toBeChecked()
+    expect(
+      await page.evaluate(() => window.updateTest.settings.autoUpdate)
+    ).toBe(false)
+    expect(await page.evaluate(() => window.updateTest.status.phase)).toBe(
+      phase
+    )
+  })
+}
+
+test("检查结束时迟到的状态不会覆盖用户刚关闭的自动下载", async ({ page }) => {
+  const panel = await openUpdates(page, {
+    phase: "idle",
+    version: null,
+    notes: null,
+  })
+  const check = panel.getByRole("button", { name: "检查更新" })
+  await expect(check).toBeEnabled()
+  await page.evaluate(() => {
+    window.updateTest.holdStatus = true
+  })
+  await check.click()
+  await page.waitForFunction(() => !!window.updateTest.finishStatus)
+  const toggle = panel.getByRole("switch")
+  await toggle.click()
+  await expect(toggle).not.toBeChecked()
+  await page.evaluate(() => window.updateTest.finishStatus())
+  await expect(check).toBeEnabled()
+  await expect(toggle).not.toBeChecked()
+})
+
+test("通道不可用时可打开正式版下载页面并保存偏好", async ({ page }) => {
+  const panel = await openUpdates(page, {
+    configured: false,
+    phase: "idle",
+    version: null,
+    notes: null,
+  })
+  await panel.getByRole("button", { name: /前往官网下载/ }).click()
+  await expect
+    .poll(() => page.evaluate(() => window.updateTest.openedUrl))
+    .toBe("https://github.com/ZhongYanZhiShi/ArcRecall/releases/latest")
+  await panel.getByRole("switch").click()
+  await expect(panel.getByRole("switch")).not.toBeChecked()
+  await panel.screenshot({ path: "artifacts/update-fallback.png" })
+})
+
+test("自动下载偏好保存失败不会把可用更新标为失败", async ({ page }) => {
+  const panel = await openUpdates(page, { phase: "available" })
+  await page.evaluate(() => {
+    window.updateTest.failSettings = true
+  })
+  await panel.getByRole("switch").click()
+  await expect(page.getByText(/保存自动更新设置失败/)).toBeVisible()
+  await expect(panel.getByRole("switch")).toBeChecked()
+  await expect(panel.getByRole("button", { name: "立即更新" })).toBeEnabled()
+})
+
 test("设置页内检查更新并展示失败重试", async ({ page }) => {
   await setup(page, { phase: "idle" })
   await page.getByRole("button", { name: "设置", exact: true }).click()
@@ -435,10 +539,16 @@ test("设置页内检查更新并展示失败重试", async ({ page }) => {
   })
   await panel.getByRole("button", { name: "检查更新", exact: true }).click()
   await expect(panel.getByText("更新未完成，当前版本仍可使用。")).toBeVisible()
+  await expect(panel.getByText("网络暂时不可用", { exact: true })).toBeVisible()
+  await panel
+    .locator('[data-slot="card"]')
+    .filter({ has: page.locator("#auto-update") })
+    .screenshot({ path: "artifacts/update-retry.png" })
   await page.evaluate(() => {
     window.updateTest.failCheck = false
   })
-  await panel.getByRole("button", { name: "重新检查", exact: true }).click()
+  await panel.getByRole("button", { name: "重新尝试", exact: true }).click()
+  await expect(panel.getByText("当前已是最新版本。")).toBeVisible()
   await expect
     .poll(() =>
       page.evaluate(

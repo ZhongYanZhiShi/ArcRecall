@@ -246,6 +246,12 @@ Under **Settings → General**, enable **Open with ArcRecall**, **Add to extract
 
 Closing the window leaves tasks running in the system tray. Reopen the app there or choose **Exit and stop tasks** to quit safely. Recovery and compression send system notifications unless cancelled. Notifications omit passwords and paths and depend on system settings.
 
+### Check for and install updates
+
+Open **Settings → General → App updates** and select **Check for updates**. When a new version is available, select **Update now** to download and verify it. Once your tasks finish, select **Install and restart**. If a check or download fails, review the error and retry in the same panel. Builds without online updates link to the official download page.
+
+Turning off automatic downloads keeps startup checks enabled. Downloads in progress continue, and you start future downloads manually. With automatic downloads enabled, the app also checks every six hours. Installation always requires confirmation.
+
 ### Reduce load and prevent automatic sleep
 
 Preferences under **Settings → General → Background tasks** persist across restarts and unified backups; both options default to off. On Windows, low-load mode applies to subsequently started external engines: each process group gets a 25% CPU quota and below-normal priority, while Hashcat uses its lighter workload profile. This does not cap the UI process or GPU utilization, and concurrent groups have separate quotas. Processing may take longer.

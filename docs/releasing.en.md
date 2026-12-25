@@ -8,7 +8,9 @@ On Windows x64, follow the [local development instructions](../CONTRIBUTING.en.m
 
 ## Prepare signing keys
 
-The scripts look for `~/.tauri/arc-recall.key` and its `.pub` file and prompt for existing keys if missing. Alternatively, set `TAURI_SIGNING_PRIVATE_KEY` to the private key path and `TAURI_UPDATER_PUBLIC_KEY` to the full public key file contents. Enter the password when prompted. Keep keys and passwords out of the repository.
+The scripts look for `~/.tauri/arc-recall.key` and its `.pub` file and prompt for existing keys if missing. Alternatively, set `TAURI_SIGNING_PRIVATE_KEY` to the private key path and `TAURI_UPDATER_PUBLIC_KEY` to the full public key file contents. Enter the password when prompted. Keep private keys and passwords out of the repository.
+
+Standard Windows x64 builds verify release updates using `plugins.updater.pubkey` in `src-tauri/tauri.conf.json`. Sign releases with the matching private key. Plan a migration before rotating keys so installed clients can verify the new packages.
 
 ## Build signed installers locally
 

@@ -12,7 +12,10 @@
     "dialog:allow-open",
     {
       "identifier": "opener:allow-open-url",
-      "allow": [{ "url": "https://github.com/ZhongYanZhiShi/ArcRecall" }]
+      "allow": [
+        { "url": "https://github.com/ZhongYanZhiShi/ArcRecall" },
+        { "url": "https://github.com/ZhongYanZhiShi/ArcRecall/releases/latest" }
+      ]
     }
   ]
 }

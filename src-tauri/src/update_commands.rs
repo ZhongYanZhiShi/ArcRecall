@@ -173,6 +173,12 @@ pub(crate) async fn app_update_check(
         return Ok(());
     }
     updater.change(|pending| {
+        // A failed recheck must retry the manifest, not download the previous offer.
+        pending.update = None;
+        pending.status.version = None;
+        pending.status.notes = None;
+        pending.status.downloaded_bytes = 0;
+        pending.status.total_bytes = None;
         pending.status.phase = "checking";
         pending.status.error = None;
     });

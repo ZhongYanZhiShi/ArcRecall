@@ -8,7 +8,9 @@
 
 ## 准备签名密钥
 
-脚本默认读取 `~/.tauri/arc-recall.key` 和对应的 `.pub` 文件，缺失时会提示选择已有密钥。也可通过 `TAURI_SIGNING_PRIVATE_KEY` 指定私钥路径，通过 `TAURI_UPDATER_PUBLIC_KEY` 提供公钥文件的完整内容。按提示输入密码，避免将密钥或密码写入仓库。
+脚本默认读取 `~/.tauri/arc-recall.key` 和对应的 `.pub` 文件，缺失时会提示选择已有密钥。也可通过 `TAURI_SIGNING_PRIVATE_KEY` 指定私钥路径，通过 `TAURI_UPDATER_PUBLIC_KEY` 提供公钥文件的完整内容。按提示输入密码，切勿将私钥或密码写入仓库。
+
+普通 Windows x64 构建使用 `src-tauri/tauri.conf.json` 中的 `plugins.updater.pubkey` 校验正式更新。发布时应使用与该公钥配对的私钥。更换签名密钥前需安排旧客户端的迁移，否则已安装的版本无法验证新安装包。
 
 ## 本地签名打包
 

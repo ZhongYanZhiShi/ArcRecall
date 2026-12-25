@@ -26,6 +26,27 @@ const TAG = `v${VERSION}`
 const COMMIT = "a".repeat(40)
 const ASSET = `ArcRecall_${VERSION}_x64-basic-setup.exe`
 const FULL_ASSET = `ArcRecall_${VERSION}_x64-full-setup.exe`
+
+test("普通桌面构建无需发布配置即可使用正式更新通道", () => {
+  const config = JSON.parse(
+    readFileSync(
+      new URL("../src-tauri/tauri.conf.json", import.meta.url),
+      "utf8"
+    )
+  )
+  const { pubkey, endpoints } = config.plugins.updater
+  const [comment, key] = Buffer.from(pubkey, "base64")
+    .toString("utf8")
+    .trim()
+    .split(/\r?\n/)
+  assert.match(comment, /^untrusted comment:/)
+  assert.equal(Buffer.from(key, "base64").length, 42)
+  assert.ok(
+    endpoints.includes(
+      "https://github.com/ZhongYanZhiShi/ArcRecall/releases/latest/download/latest.json"
+    )
+  )
+})
 const MAC_ENTRY = {
   url: "https://example.com/mac.app.tar.gz",
   signature: "mac-signature",

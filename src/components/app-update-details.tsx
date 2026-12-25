@@ -49,7 +49,7 @@ export function AppUpdateDetails({ onClose }: { onClose?: () => void }) {
     idle: "检查是否有新版本。",
     checking: "正在检查更新…",
     current: "当前已是最新版本。",
-    available: `新版本 v${status.version} 可供下载。`,
+    available: `发现新版本 v${status.version}。下载完成后，由你确认安装并重启。`,
     downloading: "正在后台下载，你可以继续使用。",
     ready: `版本 v${status.version} 已下载并通过签名校验。`,
     installing: "正在打开独立更新窗口，准备完成后本窗口将关闭…",
@@ -90,10 +90,7 @@ export function AppUpdateDetails({ onClose }: { onClose?: () => void }) {
         <Alert variant="warning">
           <AlertDescription className="break-words">
             更新未完成，当前版本仍可使用。
-            <details>
-              <summary className="cursor-pointer">查看原因</summary>
-              <p>{failure}</p>
-            </details>
+            <p className="break-all">{failure}</p>
           </AlertDescription>
         </Alert>
       )}
@@ -155,9 +152,18 @@ export function AppUpdateDetails({ onClose }: { onClose?: () => void }) {
             </Button>
           )
         ) : status.phase === "available" ? (
-          <Button disabled={busy} onClick={() => void download()}>
-            {failure ? "重新下载" : "下载更新"}
-          </Button>
+          <>
+            <Button
+              variant="outline"
+              disabled={busy}
+              onClick={() => void check()}
+            >
+              检查更新
+            </Button>
+            <Button disabled={busy} onClick={() => void download()}>
+              {failure ? "重新尝试下载" : "立即更新"}
+            </Button>
+          </>
         ) : (
           !downloading &&
           status.phase !== "installing" && (
@@ -169,7 +175,7 @@ export function AppUpdateDetails({ onClose }: { onClose?: () => void }) {
               {status.phase === "checking"
                 ? "正在检查…"
                 : failure
-                  ? "重新检查"
+                  ? "重新尝试"
                   : "检查更新"}
             </Button>
           )

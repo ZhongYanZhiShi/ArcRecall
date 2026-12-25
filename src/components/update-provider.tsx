@@ -55,6 +55,7 @@ type UpdateContextValue = {
   desktop: boolean
   loaded: boolean
   busy: boolean
+  savingAutomatic: boolean
   error: string | null
   check: () => Promise<void>
   download: () => Promise<void>
@@ -93,6 +94,9 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
   const [desktop, setDesktop] = React.useState(false)
   const [loaded, setLoaded] = React.useState(false)
   const [busy, setBusy] = React.useState(false)
+  const [savingAutomatic, setSavingAutomatic] = React.useState(false)
+  const savingPreference = React.useRef(false)
+  const preferenceRevision = React.useRef(0)
   const [error, setError] = React.useState<string | null>(null)
   const announcedUpdates = React.useRef(new Set<string>())
   const operation = React.useRef(false)
@@ -122,10 +126,18 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     toast.error(message, { id: "app-update", duration: 6_000 })
   }, [])
 
-  const refresh = React.useCallback(async () => {
+  // A poll started before the preference was saved may finish after it.
+  const refresh = React.useCallback(async (cancelled?: () => boolean) => {
+    const revision = preferenceRevision.current
     const next = await invoke<UpdateStatus>("app_update_status")
-    setStatus(next)
+    if (cancelled?.()) return
+    if (revision !== preferenceRevision.current) {
+      setStatus((current) => ({ ...next, autoUpdate: current.autoUpdate }))
+    } else {
+      setStatus(next)
+    }
     setLoaded(true)
+    return next
   }, [])
 
   const run = React.useCallback(
@@ -143,13 +155,13 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       } catch (cause) {
         if (!automatic) reportUpdateError(String(cause))
       } finally {
-        operation.current = false
-        setBusy(false)
         await refresh().catch((cause) => {
           const message = `读取更新状态失败：${String(cause)}`
           if (automatic) setError(message)
           else reportUpdateError(message)
         })
+        operation.current = false
+        setBusy(false)
       }
     },
     [refresh, reportUpdateError]
@@ -161,11 +173,7 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
     let poll: ReturnType<typeof setTimeout>
     const read = async () => {
       try {
-        const next = await invoke<UpdateStatus>("app_update_status")
-        if (cancelled) return
-        setLoaded(true)
-        setStatus(next)
-        setError(null)
+        if (await refresh(() => cancelled)) setError(null)
       } catch (cause) {
         if (!cancelled) setError(`读取更新状态失败：${String(cause)}`)
       }
@@ -190,24 +198,28 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
       clearTimeout(poll)
       clearInterval(interval)
     }
-  }, [run])
+  }, [run, refresh])
 
   const setAutomatic = async (enabled: boolean) => {
-    if (operation.current) return
-    operation.current = true
-    setBusy(true)
-    setError(null)
+    if (savingPreference.current) return
+    savingPreference.current = true
+    setSavingAutomatic(true)
     try {
-      await updateSettings({ kind: "autoUpdate", value: enabled })
-      await refresh()
+      const saved = await updateSettings({ kind: "autoUpdate", value: enabled })
+      preferenceRevision.current++
+      setStatus((current) => ({
+        ...current,
+        autoUpdate: saved.autoUpdate ?? enabled,
+      }))
     } catch (cause) {
-      reportUpdateError(`保存自动更新设置失败：${String(cause)}`)
+      toast.error(`保存自动更新设置失败：${String(cause)}`)
       return
     } finally {
-      operation.current = false
-      setBusy(false)
+      savingPreference.current = false
+      setSavingAutomatic(false)
     }
-    if (enabled) await run("app_update_check", { reason: "scheduled" }, true)
+    if (enabled && status.configured && status.phase !== "ready")
+      await run("app_update_check", { reason: "scheduled" }, true)
   }
 
   // Automatic failures stay in the persistent entry; only explicit actions toast.
@@ -291,20 +303,18 @@ export function UpdateProvider({ children }: { children: React.ReactNode }) {
         desktop,
         loaded,
         busy,
+        savingAutomatic,
         error,
         check: () => run("app_update_check", { reason: "manual" }),
         download: () => run("app_update_download"),
         install: async () => {
           if (taskBlocked || installGuard) return
           // Fresh native check; the install command retains its atomic reservation.
-          const next = await invoke<UpdateStatus>("app_update_status").catch(
-            () => null
-          )
+          const next = await refresh().catch(() => null)
           if (!next) {
             reportUpdateError("暂时无法确认任务状态，请重试。")
             return
           }
-          setStatus(next)
           if (
             next.installBlocked ||
             recoveryBlocksUpdate() ||
