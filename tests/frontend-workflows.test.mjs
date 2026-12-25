@@ -523,9 +523,14 @@ test("自动更新偏好保存失败时不开始下载，安装失败保留已�
   ).UpdateProvider
   await harness.render(Provider).props.value.setAutomatic(true)
   assert.equal(calls.length, 0)
+  const afterSave = harness.render(Provider).props.value
+  assert.equal(afterSave.error, null)
+  assert.equal(afterSave.savingAutomatic, false)
+  assert.equal(afterSave.status.autoUpdate, false)
+  assert.equal(harness.notifications.at(-1).type, "error")
   assert.match(
-    harness.render(Provider).props.value.error,
-    /保存自动更新设置失败/
+    harness.notifications.at(-1).message,
+    /保存自动更新设置失败.*disk full/
   )
   t.mock.timers.tick(0)
   await settle()
