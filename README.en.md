@@ -44,7 +44,7 @@ Recovery tries known passwords, local password history, and dictionary candidate
 
 | Format          | Volume support and limits                                                                             |
 | --------------- | ----------------------------------------------------------------------------------------------------- |
-| 7z              | Supports contiguous numbered volumes                                                                  |
+| 7z              | Open any numbered volume to locate the first part and see which files are missing                     |
 | ZIP / ZIP64     | Supports `.z01 … .zip` and `.zip.001 …` volumes                                                       |
 | RAR3 / RAR5     | Supports `.partN.rar` and legacy `.rar / .r00 …` sets; encryption variants depend on engine support   |
 | TAR / GZIP / XZ | Content detection despite misleading extensions and nested extraction; no encryption in these formats |

@@ -12,6 +12,7 @@ use super::super::runner::CancellationToken;
 use super::{ArchiveAnalysis, ArchiveFormat, RecoveryError, ensure_not_cancelled};
 
 mod rar_volumes;
+mod seven_zip_volumes;
 mod zip_volumes;
 
 pub(super) use zip_volumes::{
@@ -63,10 +64,8 @@ pub fn analyze_archive_cancellable(
     }
     let absolute = path.canonicalize()?;
     let (absolute, format, volume_paths) =
-        if let Some(zip) = zip_volumes::resolve(&absolute, cancellation)? {
-            (zip.primary, ArchiveFormat::Zip, zip.paths)
-        } else if let Some(rar) = rar_volumes::resolve(&absolute, cancellation)? {
-            (rar.primary, rar.format, rar.paths)
+        if let Some(named) = resolve_named_archive_paths(&absolute, cancellation)? {
+            (named.primary, named.format, named.paths)
         } else {
             let format = detect_archive_format(&absolute)?;
             let volumes = resolve_archive_volumes(&absolute, format, cancellation)?;
@@ -82,9 +81,13 @@ pub fn analyze_archive_cancellable(
         .and_then(|name| name.to_str())
         .unwrap_or("archive")
         .to_owned();
-    let output_name = absolute
-        .file_stem()
-        .and_then(|name| name.to_str())
+    let volume_stem = if format == ArchiveFormat::SevenZip && volume_paths.len() > 1 {
+        seven_zip_volumes::output_stem(&absolute)
+    } else {
+        None
+    };
+    let output_name = volume_stem
+        .or_else(|| absolute.file_stem().and_then(|name| name.to_str()))
         .filter(|name| !name.is_empty())
         .unwrap_or("archive");
     let suggested_output_directory = absolute
@@ -104,21 +107,32 @@ pub fn analyze_archive_cancellable(
     })
 }
 
-pub(super) fn resolve_zip_archive_paths(
-    path: &Path,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Option<(PathBuf, Vec<PathBuf>)>, RecoveryError> {
-    Ok(zip_volumes::resolve(path, cancellation)?.map(|zip| (zip.primary, zip.paths)))
+pub(super) struct NamedArchive {
+    pub(super) primary: PathBuf,
+    format: ArchiveFormat,
+    pub(super) paths: Vec<PathBuf>,
 }
 
 pub(super) fn resolve_named_archive_paths(
     path: &Path,
     cancellation: Option<&CancellationToken>,
-) -> Result<Option<(PathBuf, Vec<PathBuf>)>, RecoveryError> {
-    if let Some(zip) = resolve_zip_archive_paths(path, cancellation)? {
-        return Ok(Some(zip));
+) -> Result<Option<NamedArchive>, RecoveryError> {
+    if let Some(zip) = zip_volumes::resolve(path, cancellation)? {
+        return Ok(Some(NamedArchive {
+            primary: zip.primary,
+            format: ArchiveFormat::Zip,
+            paths: zip.paths,
+        }));
     }
-    Ok(rar_volumes::resolve(path, cancellation)?.map(|rar| (rar.primary, rar.paths)))
+    if let Some(rar) = rar_volumes::resolve(path, cancellation)? {
+        return Ok(Some(NamedArchive {
+            primary: rar.primary,
+            format: rar.format,
+            paths: rar.paths,
+        }));
+    }
+    // Continuation volumes need not have any detectable archive signature.
+    seven_zip_volumes::resolve(path, cancellation)
 }
 
 pub fn fingerprint_file_sha256(path: impl AsRef<Path>) -> Result<String, RecoveryError> {
@@ -1145,10 +1159,7 @@ fn resolve_archive_volumes(
         return Ok(vec![archive_path.to_path_buf()]);
     };
     let first_size = archive_path.metadata()?.len();
-    let declared_end = (SEVEN_ZIP_START_HEADER_SIZE as u64)
-        .checked_add(header.next_header_offset)
-        .and_then(|offset| offset.checked_add(header.next_header_size))
-        .ok_or_else(|| RecoveryError::Message("7z 起始头声明的归档大小无效。".into()))?;
+    let declared_end = header.declared_end()?;
     if declared_end <= first_size {
         return Ok(vec![archive_path.to_path_buf()]);
     }
@@ -1171,13 +1182,6 @@ fn resolve_split_volumes_by_content(
     header: &SevenZipStartHeader,
     cancellation: Option<&CancellationToken>,
 ) -> Result<Vec<PathBuf>, RecoveryError> {
-    // Once sibling filenames establish a numbered set, do not hide gaps or
-    // duplicate numbers by falling back to content-based guesses.
-    if let Some(volumes) =
-        resolve_numbered_split_volumes(first_volume, first_size, declared_end, cancellation)?
-    {
-        return Ok(volumes);
-    }
     let missing_size = declared_end - first_size;
     let exact_tail_candidates =
         find_tail_candidates(first_volume, missing_size, header, cancellation)?;
@@ -1301,155 +1305,20 @@ fn find_tail_candidates(
     Ok(candidates)
 }
 
-fn resolve_numbered_split_volumes(
-    first_volume: &Path,
-    first_size: u64,
-    declared_end: u64,
-    cancellation: Option<&CancellationToken>,
-) -> Result<Option<Vec<PathBuf>>, RecoveryError> {
-    let Some(numbered_first) = numbered_first_volume_path(first_volume) else {
-        return Ok(None);
-    };
-    let extension = numbered_first.extension().unwrap().to_str().unwrap();
-    let width = extension.len();
-    let candidates = numbered_volume_candidates(&numbered_first, width, cancellation)?;
-    if candidates.is_empty() {
-        return Ok(None);
-    }
-    let mut volumes = vec![first_volume.to_path_buf()];
-    let mut total_size = first_size;
-    let mut index = 2u64;
-    while total_size < declared_end {
-        if let Some(token) = cancellation {
-            ensure_not_cancelled(token)?;
-        }
-        let next_extension = format!("{index:0width$}");
-        if next_extension.len() > width {
-            return Err(RecoveryError::Message(format!(
-                "标准 7z 分卷数量超过 .{extension} 编号可表示的范围。"
-            )));
-        }
-        let expected = numbered_first.with_extension(&next_extension);
-        let Some(matches) = candidates.get(&index) else {
-            return Err(RecoveryError::Message(format!(
-                "标准 7z 分卷不完整：缺少 {}。",
-                path_for_display(&expected)
-            )));
-        };
-        if matches.len() != 1 {
-            return Err(RecoveryError::Message(format!(
-                "7z 分卷编号 .{next_extension} 对应多个文件，无法安全选择：{}。",
-                matches
-                    .iter()
-                    .map(|path| path_for_display(path))
-                    .collect::<Vec<_>>()
-                    .join("、")
-            )));
-        }
-        let next_volume = &matches[0];
-        let next_size = next_volume.metadata()?.len();
-        total_size = total_size
-            .checked_add(next_size)
-            .ok_or_else(|| RecoveryError::Message("7z 分卷总大小超出支持范围。".into()))?;
-        if total_size > declared_end {
-            return Err(RecoveryError::Message(format!(
-                "标准 7z 分卷 {} 超出了起始头声明的归档总大小。",
-                path_for_display(next_volume)
-            )));
-        }
-        volumes.push(next_volume.canonicalize()?);
-        index = index.saturating_add(1);
-    }
-    Ok(Some(volumes))
-}
-
-fn numbered_volume_candidates(
-    numbered_first: &Path,
-    width: usize,
-    cancellation: Option<&CancellationToken>,
-) -> Result<BTreeMap<u64, Vec<PathBuf>>, RecoveryError> {
-    let mut candidates: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
-    let Some(name) = numbered_first.file_name().and_then(|name| name.to_str()) else {
-        return Ok(candidates);
-    };
-    let prefix = &name[..name.len() - width];
-    for (entry_idx, entry) in
-        fs::read_dir(numbered_first.parent().unwrap_or_else(|| Path::new(".")))?.enumerate()
-    {
-        if entry_idx.is_multiple_of(1024)
-            && let Some(token) = cancellation
-        {
-            ensure_not_cancelled(token)?;
-        }
-        let entry = entry?;
-        if !entry.file_type()?.is_file() {
-            continue;
-        }
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        let Some(candidate_prefix) = name.get(..prefix.len()) else {
-            continue;
-        };
-        let prefix_matches = if cfg!(windows) {
-            candidate_prefix.eq_ignore_ascii_case(prefix)
-        } else {
-            candidate_prefix == prefix
-        };
-        if !prefix_matches {
-            continue;
-        }
-        let remainder = &name[prefix.len()..];
-        let digit_count = remainder.bytes().take_while(u8::is_ascii_digit).count();
-        // Read the complete digit run: .0020 must never match .002.
-        if digit_count != width {
-            continue;
-        }
-        if let Ok(index) = remainder[..digit_count].parse::<u64>()
-            && index > 1
-        {
-            candidates.entry(index).or_default().push(entry.path());
-        }
-    }
-    Ok(candidates)
-}
-
-// This is only a lookup template: keep the actual first path for reading and
-// engine staging, and never rename the user's archive.
-fn numbered_first_volume_path(first_volume: &Path) -> Option<PathBuf> {
-    let is_first_number = |number: &str| {
-        number.len() >= 2
-            && number.bytes().all(|byte| byte.is_ascii_digit())
-            && number.parse::<u64>().ok() == Some(1)
-    };
-    if first_volume
-        .extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(is_first_number)
-    {
-        return Some(first_volume.to_path_buf());
-    }
-    let name = first_volume.file_name()?.to_str()?;
-    // Restrict suffix recovery to explicit .7z.<number> names so arbitrary
-    // digits elsewhere in a disguised filename are not treated as volume IDs.
-    let number_start = name.to_ascii_lowercase().rfind(".7z.")? + 4;
-    let width = name[number_start..]
-        .bytes()
-        .take_while(u8::is_ascii_digit)
-        .count();
-    let number_end = number_start + width;
-    if !is_first_number(&name[number_start..number_end]) {
-        return None;
-    }
-    Some(first_volume.with_file_name(&name[..number_end]))
-}
-
 #[derive(Debug, Clone, Copy)]
 struct SevenZipStartHeader {
     next_header_offset: u64,
     next_header_size: u64,
     next_header_crc: u32,
+}
+
+impl SevenZipStartHeader {
+    fn declared_end(&self) -> Result<u64, RecoveryError> {
+        (SEVEN_ZIP_START_HEADER_SIZE as u64)
+            .checked_add(self.next_header_offset)
+            .and_then(|offset| offset.checked_add(self.next_header_size))
+            .ok_or_else(|| RecoveryError::Message("7z 起始头声明的归档大小无效。".into()))
+    }
 }
 
 fn read_seven_zip_start_header(

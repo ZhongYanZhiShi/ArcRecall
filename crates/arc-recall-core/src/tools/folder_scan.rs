@@ -78,6 +78,7 @@ pub fn scan_archive_folder(
     let root = root.canonicalize().map_err(|e| e.to_string())?;
     let mut pending = VecDeque::from([(root, 0usize)]);
     let mut seen = HashSet::new();
+    let mut incomplete = HashSet::new();
     let mut result = FolderScanResult::default();
     'scan: while let Some((directory, depth)) = pending.pop_front() {
         if cancellation.is_cancelled() {
@@ -130,7 +131,8 @@ pub fn scan_archive_folder(
                 }
                 continue;
             }
-            if !metadata.is_file() || seen.contains(&key(&path)) {
+            let file_key = key(&path);
+            if !metadata.is_file() || seen.contains(&file_key) || incomplete.contains(&file_key) {
                 continue;
             }
             match super::recovery::analyze_archive_cancellable(&path, Some(cancellation)) {
@@ -158,6 +160,12 @@ pub fn scan_archive_folder(
                     break 'scan;
                 }
                 Err(error) => {
+                    if let super::RecoveryError::MissingSevenZipVolumes { existing, .. } = &error {
+                        incomplete.extend(existing.iter().map(|part| key(part)));
+                        result.ignored_files += existing.len();
+                        warn(&mut result, &path, error.to_string());
+                        continue;
+                    }
                     result.ignored_files += 1;
                     let extension = path
                         .extension()

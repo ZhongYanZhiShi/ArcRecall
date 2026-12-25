@@ -225,7 +225,12 @@ async fn recovery_start_inner(
             let path = std::fs::canonicalize(requested_path)
                 .map_err(|error| format!("无法解析归档路径：{error}"))?;
             let analysis = analyze_archive(&path).map_err(|error| error.to_string())?;
-            Ok::<_, String>((path, analysis))
+            let primary = if analysis.format == arc_recall_core::ArchiveFormat::SevenZip {
+                analysis.volume_paths.first().cloned().unwrap_or(path)
+            } else {
+                path
+            };
+            Ok::<_, String>((primary, analysis))
         })
         .await
         .map_err(|error| error.to_string())??

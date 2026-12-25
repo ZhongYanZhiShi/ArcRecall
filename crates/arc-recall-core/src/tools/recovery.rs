@@ -540,12 +540,27 @@ pub struct SkippedScanDirectory {
     pub(crate) inherited_password: Option<String>,
 }
 
+pub(super) const MAX_MISSING_VOLUME_NAMES: usize = 10_000;
+
+fn missing_volume_summary(names: &[String]) -> String {
+    if names.len() <= 3 {
+        return names.join("、");
+    }
+    format!("{} 等分卷，详见分卷诊断", names[..3].join("、"))
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     #[error("找不到文件：{0}")]
     NotFound(String),
     #[error("当前支持 7z、ZIP、RAR3、RAR5、TAR、GZIP 和 XZ 归档")]
     UnsupportedFormat,
+    #[error("7z 分卷不完整，缺少 {}。请将分卷放在同一目录后重试。", missing_volume_summary(.missing))]
+    MissingSevenZipVolumes {
+        primary: PathBuf,
+        existing: Vec<PathBuf>,
+        missing: Vec<String>,
+    },
     #[error("恢复引擎缺失：{0}")]
     MissingTool(String),
     #[error("外部工具执行失败：{0}")]

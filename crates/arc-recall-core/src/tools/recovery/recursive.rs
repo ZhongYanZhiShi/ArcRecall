@@ -978,16 +978,17 @@ fn find_new_or_changed_archives(
                     .is_none_or(|previous| current.has_changed_since(previous))
             {
                 match super::archive::resolve_named_archive_paths(&path, Some(cancellation)) {
-                    Ok(Some((primary, members))) => {
+                    Ok(Some(named)) => {
                         // Cache only members of a successfully validated set, for
                         // this scan. Keep ReadDir's parent spelling (canonical
                         // Windows paths may otherwise have a different prefix).
                         let parent = path.parent().unwrap_or_else(|| Path::new("."));
                         named_members.extend(
-                            members.iter().filter_map(|member| {
+                            named.paths.iter().filter_map(|member| {
                                 member.file_name().map(|name| parent.join(name))
                             }),
                         );
+                        let primary = named.primary;
                         if !excluded.contains(&primary) && named_archives.insert(primary.clone()) {
                             archives.push(primary);
                         }

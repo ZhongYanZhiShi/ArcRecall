@@ -114,7 +114,49 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         analysis_error: None,
         recognizable: false,
     };
-    let Some(mut p) = path.file_name().and_then(|s| s.to_str()).and_then(pattern) else {
+    let analysis = super::analyze_archive(path);
+    if let Err(super::RecoveryError::MissingSevenZipVolumes {
+        primary,
+        existing,
+        missing,
+    }) = analysis
+    {
+        result.primary_path = super::path_for_display(&primary);
+        result.existing = existing
+            .iter()
+            .map(|v| super::path_for_display(v))
+            .collect();
+        result.missing = missing;
+        if result.missing.len() == super::recovery::MAX_MISSING_VOLUME_NAMES {
+            result
+                .warnings
+                .push("缺卷清单已达到 10000 项显示上限，请先核对卷号和首卷。".into());
+        }
+        return Ok(result);
+    }
+    let parsed = path.file_name().and_then(|s| s.to_str()).and_then(pattern);
+    if let Ok(analysis) = analysis {
+        let seven_zip_set =
+            analysis.format == super::ArchiveFormat::SevenZip && analysis.volume_count > 1;
+        let rar = parsed
+            .as_ref()
+            .is_some_and(|p| matches!(p.kind, Kind::RarOld | Kind::RarPart))
+            && matches!(
+                analysis.format,
+                super::ArchiveFormat::Rar3 | super::ArchiveFormat::Rar5
+            );
+        if seven_zip_set || (parsed.is_some() && !rar && analysis.is_confirmed_standalone()) {
+            result.recognizable = true;
+            result.primary_path = analysis.archive_path;
+            result.existing = analysis
+                .volume_paths
+                .iter()
+                .map(|volume| super::path_for_display(volume))
+                .collect();
+            return Ok(result);
+        }
+    }
+    let Some(mut p) = parsed else {
         result
             .warnings
             .push("未识别到常规分卷命名；仍会按文件内容检查归档。".into());
@@ -124,23 +166,6 @@ pub fn diagnose_volumes(path: &Path) -> Result<VolumeDiagnostics, String> {
         apply_analysis(&mut result, path);
         return Ok(result);
     };
-    if let Ok(analysis) = super::analyze_archive(path)
-        && !(matches!(p.kind, Kind::RarOld | Kind::RarPart)
-            && matches!(
-                analysis.format,
-                super::ArchiveFormat::Rar3 | super::ArchiveFormat::Rar5
-            ))
-        && analysis.is_confirmed_standalone()
-    {
-        result.recognizable = true;
-        result.primary_path = analysis.archive_path;
-        result.existing = analysis
-            .volume_paths
-            .iter()
-            .map(|volume| super::path_for_display(volume))
-            .collect();
-        return Ok(result);
-    }
     if p.kind == Kind::Zip
         && path
             .extension()

@@ -8,6 +8,8 @@ use super::*;
 mod additional_formats;
 #[path = "tests/checkpoints.rs"]
 mod checkpoints;
+#[path = "tests/seven_zip_volumes.rs"]
+mod seven_zip_volumes;
 #[path = "tests/zip_volumes.rs"]
 mod zip_volumes;
 

@@ -489,7 +489,9 @@ pub(super) fn catch_recovery_panic<T>(
 
 pub(super) fn recovery_failure_kind(error: &RecoveryError) -> RecoveryFailureKind {
     match error {
-        RecoveryError::InvalidArchive(_) => RecoveryFailureKind::InvalidArchive,
+        RecoveryError::InvalidArchive(_) | RecoveryError::MissingSevenZipVolumes { .. } => {
+            RecoveryFailureKind::InvalidArchive
+        }
         RecoveryError::UnsupportedFormat => RecoveryFailureKind::UnsupportedFormat,
         RecoveryError::MissingTool(_) => RecoveryFailureKind::MissingTool,
         RecoveryError::NotFound(_) => RecoveryFailureKind::NotFound,

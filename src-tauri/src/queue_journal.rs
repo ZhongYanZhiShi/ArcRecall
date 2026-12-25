@@ -1,7 +1,7 @@
 //! Opt-in queue checkpoints. Deliberately excludes passwords, logs and raw task events.
 use std::{collections::BTreeMap, fs, io::Write, path::PathBuf, time::UNIX_EPOCH};
 
-use arc_recall_core::{RecoveryComputeMode, analyze_archive};
+use arc_recall_core::{RecoveryComputeMode, RecoveryError, analyze_archive};
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
@@ -70,8 +70,19 @@ pub(crate) struct QueueJournal {
 }
 
 fn source_stamp(path: &str) -> Result<Vec<SourceStamp>, String> {
-    let analysis = analyze_archive(path)
-        .map_err(|_| "源文件缺失、分卷不完整或归档已不可读，请移除后重新添加。")?;
+    let analysis = analyze_archive(path).map_err(|error| match error {
+        RecoveryError::MissingSevenZipVolumes { .. } => {
+            format!("{error}请移除该队列项并重新添加。")
+        }
+        RecoveryError::NotFound(_) => {
+            let name = std::path::Path::new(path)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy();
+            format!("源文件 {name} 缺失或不可读，请移除后重新添加。")
+        }
+        _ => "源文件缺失、分卷不完整或归档已不可读，请移除后重新添加。".into(),
+    })?;
     analysis
         .volume_paths
         .iter()
@@ -340,6 +351,39 @@ mod tests {
         assert!(store.load().is_err());
         store.save(false, vec![]).unwrap();
         assert!(!store.load().unwrap().enabled);
+    }
+
+    #[test]
+    fn restored_queue_identifies_a_missing_volume_and_keeps_the_original_stamp() {
+        let root = tempfile::tempdir().unwrap();
+        let first = root.path().join("分卷资料.7z.001");
+        let last = first.with_extension("002");
+        fs::write(
+            &first,
+            hex::decode("377abcaf271c0004e7f3e38e0000000000000000080000000000000081ee5914")
+                .unwrap(),
+        )
+        .unwrap();
+        fs::write(&last, b"nexthead").unwrap();
+        let mut store = QueueJournal::new(root.path().join("queue.json"));
+        store
+            .save(true, vec![entry(first.to_str().unwrap())])
+            .unwrap();
+        let original = store.load().unwrap().items.remove(0);
+        assert_eq!(original.stamp.as_ref().unwrap().len(), 2);
+        for volume in [&last, &first] {
+            let held = root.path().join("暂存.bin");
+            fs::rename(volume, &held).unwrap();
+            let blocked = store.load().unwrap().items.remove(0);
+            let message = blocked.blocked_reason.unwrap();
+            assert!(
+                message.contains(volume.file_name().unwrap().to_str().unwrap()),
+                "{message}"
+            );
+            assert_eq!(blocked.stamp, original.stamp);
+            fs::rename(&held, volume).unwrap();
+            assert!(store.load().unwrap().items[0].blocked_reason.is_none());
+        }
     }
 
     #[test]
