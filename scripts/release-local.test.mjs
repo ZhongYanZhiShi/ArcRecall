@@ -12,7 +12,9 @@ import {
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { fileURLToPath } from "node:url"
 
+import { verifyInstallers } from "./release-artifacts.mjs"
 import {
   assertPlatform,
   execute,
@@ -26,6 +28,16 @@ const TAG = `v${VERSION}`
 const COMMIT = "a".repeat(40)
 const ASSET = `ArcRecall_${VERSION}_x64-basic-setup.exe`
 const FULL_ASSET = `ArcRecall_${VERSION}_x64-full-setup.exe`
+const FILES = [
+  ASSET,
+  ASSET + ".sig",
+  FULL_ASSET,
+  FULL_ASSET + ".sig",
+  "latest.json",
+]
+const isUpload = (args) => args[1]?.startsWith("https://uploads.github.com/")
+const digest = (contents) =>
+  "sha256:" + createHash("sha256").update(contents).digest("hex")
 
 test("普通桌面构建无需发布配置即可使用正式更新通道", () => {
   const config = JSON.parse(
@@ -63,8 +75,19 @@ function fixture(t, overrides = {}) {
     mkdirSync(path.dirname(destination), { recursive: true })
     writeFileSync(destination, contents)
   }
-  write("package.json", JSON.stringify({ version }))
-  write("src-tauri/tauri.conf.json", JSON.stringify({ version }))
+  const scripts = {
+    "test:desktop": "smoke",
+    "test:desktop:update": "upgrade",
+    "test:desktop:lifecycle": "lifecycle",
+  }
+  write("package.json", JSON.stringify({ version, scripts }))
+  write(
+    "src-tauri/tauri.conf.json",
+    JSON.stringify({
+      version,
+      plugins: { updater: { pubkey: "test-public-key" } },
+    })
+  )
   write("src-tauri/Cargo.toml", `[package]\nversion = "${version}"\n`)
   write(
     `.github/release-notes/${tag}.md`,
@@ -72,9 +95,22 @@ function fixture(t, overrides = {}) {
   )
   const calls = []
   let releaseReads = 0
+  let hiddenReads = overrides.hiddenReads ?? 0
+  let idReads = 0
   let remoteRelease = overrides.release
     ? { id: 1, ...structuredClone(overrides.release) }
     : null
+  const old = remoteRelease?.assets.find(
+    (asset) => asset.name === "latest.json"
+  )
+  const previous = JSON.stringify(overrides.manifest)
+  if (old && previous)
+    Object.assign(old, {
+      id: 77,
+      digest: digest(previous),
+      state: "uploaded",
+      size: Buffer.byteLength(previous),
+    })
   const execute = (command, args, options) => {
     calls.push({ command, args, options })
     if (overrides.fail?.(command, args))
@@ -90,6 +126,67 @@ function fixture(t, overrides = {}) {
     }
     if (command === "gh" && args[0] === "api") {
       if (args[1] === "user") return overrides.login ?? "ZhongYanZhiShi"
+      if (args[1].endsWith("/releases/assets/77")) {
+        if (args.includes("DELETE")) {
+          remoteRelease.assets = remoteRelease.assets.filter(
+            (asset) => asset.id !== 77
+          )
+          return ""
+        }
+        return previous
+      }
+      if (isUpload(args)) {
+        const file = args.at(-1)
+        const name = path.basename(file)
+        assert.equal(
+          args[1],
+          "https://uploads.github.com/repos/ZhongYanZhiShi/ArcRecall/releases/1/assets?name=" +
+            name
+        )
+        assert.ok(args.includes("Content-Type: application/octet-stream"))
+        assert.equal(args.at(-2), "--input")
+        assert.ok(!remoteRelease.assets.some((a) => a.name === name))
+        const contents = readFileSync(file)
+        const asset = {
+          name,
+          state: "uploaded",
+          size: contents.length,
+          digest: digest(contents),
+        }
+        overrides.changeAsset?.(asset)
+        remoteRelease.assets.push(asset)
+        overrides.afterFile?.(asset)
+        overrides.afterUpload?.(remoteRelease)
+        return JSON.stringify(asset)
+      }
+      if (args.includes("POST")) {
+        const body = JSON.parse(options.input)
+        remoteRelease = {
+          id: 1,
+          tag_name: body.tag_name,
+          draft: body.draft,
+          prerelease: body.prerelease,
+          assets: [],
+        }
+        if (overrides.lostCreate) throw new Error("response lost")
+        if (overrides.missingId) return "{}"
+        return JSON.stringify(
+          overrides.idOnly ? { id: remoteRelease.id } : remoteRelease
+        )
+      }
+      if (args.includes("PATCH")) {
+        if (!overrides.unconfirmedPublish)
+          remoteRelease.draft = JSON.parse(options.input).draft
+        if (overrides.lostPublish) throw new Error("response lost")
+        return JSON.stringify(remoteRelease)
+      }
+      if (args[1].endsWith("/releases/1")) {
+        if (++idReads <= (overrides.delayId ?? 0)) throw new Error("404")
+        if (idReads <= (overrides.incompleteReads ?? 0))
+          return JSON.stringify({ id: 1, draft: true, tag_name: null })
+        return JSON.stringify(remoteRelease)
+      }
+      if (remoteRelease && hiddenReads-- > 0) return "[[]]"
       releaseReads++
       const release =
         overrides.changedRelease && releaseReads > 1
@@ -114,54 +211,22 @@ function fixture(t, overrides = {}) {
             : `${edition}-signature\n`
         )
     }
-    if (command === "gh" && args[1] === "download") {
-      writeFileSync(
-        args[args.indexOf("--output") + 1],
-        JSON.stringify(overrides.manifest)
-      )
-    }
-    if (command === "gh" && args[1] === "create") {
-      remoteRelease = {
-        id: 1,
-        tag_name: tag,
-        draft: true,
-        prerelease: args.includes("--prerelease"),
-        assets: [],
-      }
-    }
-    if (command === "gh" && args[1] === "upload") {
-      for (const file of args.slice(3, args.indexOf("--repo"))) {
-        const contents = readFileSync(file)
-        const name = path.basename(file)
-        const asset = {
-          name,
-          state: "uploaded",
-          size: contents.length,
-          digest: `sha256:${createHash("sha256").update(contents).digest("hex")}`,
-        }
-        overrides.changeAsset?.(asset)
-        remoteRelease.assets = remoteRelease.assets.filter(
-          (existing) => existing.name !== name
-        )
-        remoteRelease.assets.push(asset)
-      }
-      overrides.afterUpload?.(remoteRelease)
-    }
-    if (command === "gh" && args[1] === "edit" && !overrides.unconfirmedPublish)
-      remoteRelease.draft = false
     return ""
   }
   return {
     root,
     write,
     calls,
-    publish: (options = {}) =>
+    publish: (options = {}, dependencies = {}) =>
       releaseLocal(
         { tag, ...options },
         {
           root,
           execute,
           log: () => {},
+          verifyInstallers: () => {},
+          sleep: () => {},
+          ...dependencies,
           platform: "win32",
           arch: "x64",
           env: {
@@ -175,12 +240,279 @@ function fixture(t, overrides = {}) {
 
 function mutations(calls) {
   return calls.filter(
-    ({ command, args }) =>
-      command === "gh" &&
-      args[0] === "release" &&
-      ["create", "upload", "edit", "delete"].includes(args[1])
+    ({ command, args }) => command === "gh" && args.includes("--method")
   )
 }
+const operation = ({ args }) =>
+  isUpload(args) ? path.basename(args.at(-1)) : args[3]
+
+test("创建响应仅提供 ID 时不再依赖标签列表，短暂的 404 会自动重查", (t) => {
+  const f = fixture(t, { hiddenReads: Infinity, delayId: 3, idOnly: true })
+  const waits = []
+  f.publish({ publish: true }, { sleep: (ms) => waits.push(ms) })
+  assert.deepEqual(waits, [1000, 2000, 4000])
+  assert.deepEqual(mutations(f.calls).map(operation), [
+    "POST",
+    ...FILES,
+    "PATCH",
+  ])
+  assert.equal(
+    f.calls.filter(({ args }) => args.includes("--paginate")).length,
+    2
+  )
+})
+
+test("创建、上传及发布响应丢失时按远端结果继续，每项只写一次", (t) => {
+  const f = fixture(t, {
+    lostCreate: true,
+    hiddenReads: 2,
+    lostPublish: true,
+    afterFile: () => {
+      throw new Error("response lost")
+    },
+  })
+  f.publish({ publish: true })
+  assert.deepEqual(mutations(f.calls).map(operation), [
+    "POST",
+    ...FILES,
+    "PATCH",
+  ])
+})
+
+test("创建响应缺少 ID 或草稿信息暂时不完整时等待同一草稿，不重复创建", (t) => {
+  const f = fixture(t, { missingId: true, hiddenReads: 2, incompleteReads: 1 })
+  const waits = []
+  f.publish({ publish: true }, { sleep: (ms) => waits.push(ms) })
+  assert.deepEqual(waits, [1000, 2000, 1000])
+  assert.deepEqual(mutations(f.calls).map(operation), [
+    "POST",
+    ...FILES,
+    "PATCH",
+  ])
+})
+
+test("仅清理本次上传收到 502 后留下的空占位附件，再重试该文件", (t) => {
+  for (const [httpStatus, size, digest, canRetry] of [
+    [502, 0, null, true],
+    [502, 1, null, false],
+    [502, 0, "sha256:unexpected", false],
+    [undefined, 0, null, false],
+  ]) {
+    let first = true
+    const f = fixture(t, {
+      afterFile(asset) {
+        if (!first) return
+        first = false
+        Object.assign(asset, { id: 77, state: "starter", size, digest })
+        throw Object.assign(new Error("gateway"), { httpStatus })
+      },
+    })
+    if (canRetry) {
+      f.publish({ publish: true })
+      assert.deepEqual(mutations(f.calls).map(operation), [
+        "POST",
+        ASSET,
+        "DELETE",
+        ...FILES,
+        "PATCH",
+      ])
+    } else {
+      assert.throws(() => f.publish({ publish: true }), /完整性校验/)
+      assert.deepEqual(mutations(f.calls).map(operation), ["POST", ASSET])
+    }
+  }
+})
+
+test("按 ID 持续查不到草稿时有界退出，重试时列表不可见也不再创建", (t) => {
+  const f = fixture(t, { delayId: 7, hiddenReads: Infinity })
+  const waits = []
+  assert.throws(
+    () => f.publish({ publish: true }, { sleep: (ms) => waits.push(ms) }),
+    /未能确认/
+  )
+  assert.equal(waits.length, 5)
+  assert.deepEqual(mutations(f.calls).map(operation), ["POST"])
+  f.publish({ publish: true })
+  assert.deepEqual(mutations(f.calls).map(operation), [
+    "POST",
+    ...FILES,
+    "PATCH",
+  ])
+  assert.equal(f.calls.filter(({ args }) => args[0] === "test:ui").length, 1)
+})
+
+test("中断后同一提交重试只补缺失附件，校验后可直接发布已完成的草稿", (t) => {
+  let offline = true
+  const f = fixture(t, {
+    fail: (cmd, args) =>
+      offline &&
+      cmd === "gh" &&
+      isUpload(args) &&
+      args.at(-1).endsWith(FULL_ASSET),
+  })
+  assert.throws(() => f.publish({ publish: true }), /simulated/)
+  const offset = f.calls.length
+  offline = false
+  f.publish()
+  assert.deepEqual(
+    mutations(f.calls.slice(offset)).map(operation),
+    FILES.slice(2)
+  )
+  const finished = f.calls.length
+  f.publish({ publish: true })
+  assert.deepEqual(mutations(f.calls.slice(finished)).map(operation), ["PATCH"])
+  assert.equal(f.calls.filter(({ args }) => args.includes("tauri")).length, 2)
+  assert.ok(
+    !readdirSync(path.join(f.root, "artifacts")).some((name) =>
+      name.startsWith("resume-")
+    )
+  )
+})
+
+test("本地产物在中断后被改写时拒绝续传", (t) => {
+  const f = fixture(t)
+  const output = f.publish()
+  writeFileSync(path.join(output, ASSET), "different")
+  const offset = f.calls.length
+  assert.throws(() => f.publish({ publish: true }), /本地发布文件已改变/)
+  assert.equal(mutations(f.calls.slice(offset)).length, 0)
+})
+
+test("推送成功后网络断开，重试会先核对远端标签再复用已经验证的文件", (t) => {
+  const f = fixture(t)
+  assert.throws(
+    () =>
+      f.publish(
+        {},
+        {
+          pushSource: () => {
+            throw new Error("network interrupted")
+          },
+        }
+      ),
+    /network interrupted/
+  )
+  assert.equal(mutations(f.calls).length, 0)
+  const offset = f.calls.length
+  f.publish(
+    { publish: true },
+    { remoteTag: true, pushSource: () => assert.fail("已经推送过标签") }
+  )
+  const retry = f.calls.slice(offset)
+  assert.ok(retry.some(({ args }) => args[0] === "ls-remote"))
+  assert.ok(
+    !retry.some(
+      ({ args }) => args.includes("tauri") || args.includes("install")
+    )
+  )
+  assert.deepEqual(mutations(retry).map(operation), ["POST", ...FILES, "PATCH"])
+})
+
+test("内置公钥不匹配时在构建和推送前终止", (t) => {
+  const f = fixture(t)
+  f.write(
+    "src-tauri/tauri.conf.json",
+    JSON.stringify({
+      version: VERSION,
+      plugins: { updater: { pubkey: "other" } },
+    })
+  )
+  assert.throws(
+    () => f.publish({}, { pushSource: () => assert.fail() }),
+    /内置公钥/
+  )
+  assert.ok(!f.calls.some(({ args }) => args[0] === "install"))
+  assert.equal(mutations(f.calls).length, 0)
+})
+
+test("发布前的测试、两版构建或签名校验任一失败都不调用推送", (t) => {
+  for (const [program, step] of [
+    ...[
+      "format:check",
+      "lint",
+      "typecheck",
+      "test",
+      "build",
+      "test:ui",
+      "test:desktop",
+      "test:desktop:lifecycle",
+      "test:desktop:update",
+      "src-tauri/tauri.windows.basic.conf.json",
+      "src-tauri/tauri.windows.full.conf.json",
+    ].map((name) => ["pnpm", name]),
+    ...["fmt", "clippy", "test", "build"].map((name) => ["cargo", name]),
+    ["verify", "signatures"],
+  ]) {
+    const f = fixture(t, {
+      fail: (cmd, args) => cmd === program && args.includes(step),
+    })
+    let pushed = false
+    assert.throws(
+      () =>
+        f.publish(
+          {},
+          {
+            pushSource: () => {
+              pushed = true
+            },
+            verifyInstallers: () => {
+              assert.equal(step, "signatures")
+              throw new Error("simulated verification failure")
+            },
+          }
+        ),
+      /simulated/
+    )
+    assert.equal(pushed, false, step)
+    assert.equal(mutations(f.calls).length, 0)
+  }
+})
+
+test("向导完成所有检查和两版验签后才推送已测提交，先推送再创建草稿", (t) => {
+  const f = fixture(t)
+  let verified = false
+  let pushed = false
+  f.publish(
+    {},
+    {
+      verifyInstallers: (_dir, names) => {
+        assert.deepEqual(names, [ASSET, FULL_ASSET])
+        verified = true
+      },
+      pushSource: (commit) => {
+        assert.equal(commit, COMMIT)
+        assert.equal(verified, true)
+        for (const check of [
+          "test",
+          "test:ui",
+          "test:desktop",
+          "test:desktop:lifecycle",
+          "test:desktop:update",
+        ]) {
+          assert.ok(
+            f.calls.some(
+              ({ command, args }) => command === "pnpm" && args[0] === check
+            )
+          )
+        }
+        assert.equal(
+          f.calls.find(
+            ({ command, args }) => command === "cargo" && args[0] === "test"
+          ).options.env.RUST_TEST_THREADS,
+          "2"
+        )
+        assert.equal(
+          f.calls.filter(({ args }) => args.includes("tauri")).length,
+          2
+        )
+        assert.equal(mutations(f.calls).length, 0)
+        pushed = true
+      },
+    }
+  )
+  assert.equal(pushed, true)
+  assert.deepEqual(mutations(f.calls).map(operation), ["POST", ...FILES])
+})
 
 test("版本参数拒绝注入、路径和不合法预发布编号", () => {
   for (const tag of [
@@ -218,6 +550,66 @@ test("子进程参数不经过 shell 展开", () => {
     ),
     literal
   )
+})
+
+test("测试和普通子进程不会继承发布私钥和密码，API 请求正文按原样传入", () => {
+  const input = '临时说明\n含有 $ 和引号 "\n'
+  assert.equal(
+    execute(
+      process.execPath,
+      [
+        "-e",
+        `
+    if (process.env.TAURI_SIGNING_PRIVATE_KEY || process.env.TAURI_SIGNING_PRIVATE_KEY_PASSWORD) process.exit(1)
+    process.stdin.pipe(process.stdout)
+  `,
+      ],
+      {
+        capture: true,
+        raw: true,
+        input,
+        env: {
+          TAURI_SIGNING_PRIVATE_KEY: "fixture-only",
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "fixture-only",
+        },
+      }
+    ),
+    input
+  )
+})
+
+test("Tauri 临时签名可验证，拒绝不同的版本、内容及签名", (t) => {
+  const f = fixture(t)
+  const cli = fileURLToPath(
+    new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url)
+  )
+  const signer = (...args) =>
+    execute(process.execPath, [cli, "signer", ...args], {
+      cwd: f.root,
+      capture: true,
+    })
+  const key = path.join(f.root, "fixture.key")
+  signer("generate", "--ci", "--write-keys", key)
+  const publicKey = readFileSync(key + ".pub", "utf8")
+  for (const name of [ASSET, FULL_ASSET]) {
+    f.write(name, name)
+    signer(
+      "sign",
+      "--private-key-path",
+      key,
+      "--app-version",
+      VERSION,
+      path.join(f.root, name)
+    )
+  }
+  const verify = (version = VERSION) =>
+    verifyInstallers(f.root, [ASSET, FULL_ASSET], version, publicKey)
+  verify()
+  assert.throws(() => verify("0.2.1"), /签名版本/)
+  f.write(FULL_ASSET, "changed")
+  assert.throws(() => verify(), /签名校验失败/)
+  f.write(FULL_ASSET + ".sig", "invalid")
+  assert.throws(() => verify(), /签名/)
 })
 
 test(
@@ -388,28 +780,21 @@ test("自动发布必须等两版安装包、两份签名和清单全部上传�
   const f = fixture(t)
   f.publish({ publish: true })
   const writes = mutations(f.calls)
-  assert.deepEqual(
-    writes.map(({ args }) => args[1]),
-    ["create", "upload", "upload", "edit"]
-  )
-  assert.ok(writes[0].args.includes("--draft"))
-  assert.deepEqual(
-    writes[1].args
-      .slice(3, writes[1].args.indexOf("--repo"))
-      .map((file) => path.basename(file)),
-    [ASSET, `${ASSET}.sig`, FULL_ASSET, `${FULL_ASSET}.sig`]
-  )
-  assert.ok(writes[2].args[3].endsWith("latest.json"))
-  assert.ok(writes[3].args.includes("--draft=false"))
-  assert.ok(writes[3].args.includes("--latest=true"))
+  assert.deepEqual(writes.map(operation), ["POST", ...FILES, "PATCH"])
+  assert.equal(JSON.parse(writes[0].options.input).draft, true)
+  assert.match(writes.at(-1).args[1], /\/releases\/1$/)
+  assert.deepEqual(JSON.parse(writes.at(-1).options.input), {
+    draft: false,
+    make_latest: "true",
+  })
 })
 
 test("自动发布 beta 保留预发布标记且不设为 Latest", (t) => {
   const f = fixture(t, { version: "0.2.0-beta.1" })
   f.publish({ publish: true })
   const writes = mutations(f.calls)
-  assert.ok(writes[0].args.includes("--prerelease"))
-  assert.ok(writes.at(-1).args.includes("--latest=false"))
+  assert.equal(JSON.parse(writes[0].options.input).prerelease, true)
+  assert.equal(JSON.parse(writes.at(-1).options.input).make_latest, "false")
 })
 
 test("任一附件上传失败都不正式发布，并保留完整本地产物", (t) => {
@@ -417,11 +802,11 @@ test("任一附件上传失败都不正式发布，并保留完整本地产物",
     const f = fixture(t, {
       fail: (command, args) =>
         command === "gh" &&
-        args[1] === "upload" &&
+        isUpload(args) &&
         args.some((arg) => arg.endsWith(name)),
     })
     assert.throws(() => f.publish({ publish: true }), /simulated/)
-    assert.ok(!mutations(f.calls).some(({ args }) => args[1] === "edit"))
+    assert.ok(!mutations(f.calls).some(({ args }) => args.includes("PATCH")))
     const output = path.join(
       f.root,
       "artifacts",
@@ -454,7 +839,7 @@ test("任一远端附件哈希、大小或上传状态不正确都保留草稿",
         },
       })
       assert.throws(() => f.publish({ publish: true }), /完整性校验/)
-      assert.ok(!mutations(f.calls).some(({ args }) => args[1] === "edit"))
+      assert.ok(!mutations(f.calls).some(({ args }) => args.includes("PATCH")))
     }
   }
 })
@@ -470,7 +855,7 @@ test("上传期间草稿被替换或公开时停止自动发布", (t) => {
   ]) {
     const f = fixture(t, { afterUpload })
     assert.throws(() => f.publish({ publish: true }), /草稿或源码已变化/)
-    assert.ok(!mutations(f.calls).some(({ args }) => args[1] === "edit"))
+    assert.ok(!mutations(f.calls).some(({ args }) => args.includes("PATCH")))
   }
 })
 
@@ -518,8 +903,8 @@ test("正确标记的 beta 草稿可复用", (t) => {
   })
   existing.publish()
   assert.deepEqual(
-    mutations(existing.calls).map(({ args }) => args[1]),
-    ["upload", "upload"]
+    mutations(existing.calls).map(operation),
+    FILES.map((name) => name.replace(VERSION, version))
   )
 })
 
@@ -626,16 +1011,14 @@ test("成功构建只创建草稿，安装包先于更新清单上传", (t) => {
   const f = fixture(t)
   f.publish()
   const writes = mutations(f.calls)
-  assert.deepEqual(
-    writes.map(({ args }) => args[1]),
-    ["create", "upload", "upload"]
-  )
-  assert.ok(writes[0].args.includes("--draft"))
-  assert.ok(writes[0].args.includes("--verify-tag"))
-  assert.ok(writes[0].args.includes("--notes-file"))
-  assert.ok(writes[1].args[3].endsWith(ASSET))
-  assert.ok(!writes[1].args.includes("--clobber"))
-  const manifest = JSON.parse(readFileSync(writes[2].args[3], "utf8"))
+  assert.deepEqual(writes.map(operation), ["POST", ...FILES])
+  assert.ok(writes[0].args.includes("--input"))
+  const body = JSON.parse(writes[0].options.input)
+  assert.equal(body.draft, true)
+  assert.equal(body.tag_name, TAG)
+  assert.equal(body.target_commitish, COMMIT)
+  assert.match(body.body, /Release notes with `code` and \$literal/)
+  const manifest = JSON.parse(readFileSync(writes.at(-1).args.at(-1), "utf8"))
   assert.equal(manifest.version, VERSION)
   assert.equal(
     manifest.platforms["windows-x86_64"].signature,
@@ -658,12 +1041,13 @@ test("追加 Windows 产物保留同一草稿的 macOS 更新入口", (t) => {
   })
   f.publish()
   const writes = mutations(f.calls)
-  assert.deepEqual(
-    writes.map(({ args }) => args[1]),
-    ["upload", "upload"]
-  )
-  assert.ok(writes[1].args.includes("--clobber"))
-  const manifest = JSON.parse(readFileSync(writes[1].args[3], "utf8"))
+  assert.deepEqual(writes.map(operation), [
+    ...FILES.slice(0, 4),
+    "DELETE",
+    "latest.json",
+  ])
+  assert.match(writes[4].args[1], /\/assets\/77$/)
+  const manifest = JSON.parse(readFileSync(writes.at(-1).args.at(-1), "utf8"))
   assert.deepEqual(manifest.platforms["darwin-aarch64"], MAC_ENTRY)
 })
 

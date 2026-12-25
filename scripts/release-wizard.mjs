@@ -105,12 +105,32 @@ export async function releaseWizard(options, dependencies = {}) {
   const run = (program, args, extra = {}) =>
     command(program, args, { cwd: root, ...extra })
   const read = (program, args) => run(program, args, { capture: true })
+  const untrackedSource = () =>
+    read("git", [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "--",
+      ".",
+      ":(exclude)assets/**",
+    ])
   const clean = () => {
-    if (read("git", ["status", "--porcelain", "--untracked-files=normal"])) {
+    const status = read("git", [
+      "status",
+      "--porcelain",
+      "--untracked-files=normal",
+    ])
+    // Let Git handle quoted and non-ASCII paths. Tracked assets still count.
+    if (
+      status &&
+      (read("git", ["status", "--porcelain", "--untracked-files=no"]) ||
+        untrackedSource())
+    ) {
       throw new Error(
         "工作区有未提交改动。请先检查并提交，再运行 pnpm release。"
       )
     }
+    return Boolean(status)
   }
   assertPlatform(
     dependencies.platform ?? process.platform,
@@ -118,7 +138,9 @@ export async function releaseWizard(options, dependencies = {}) {
   )
   if (env.GITHUB_ACTIONS === "true")
     throw new Error("一键发布只允许在本机运行。")
-  clean()
+  const isolated = clean()
+  if (isolated)
+    log("未跟踪的 assets 素材将留在原目录。发布时将从提交创建独立工作树。")
   if (read("git", ["branch", "--show-current"]) !== "main") {
     throw new Error("请先切换到 main 分支，一键发布仅从 main 执行。")
   }
@@ -129,13 +151,19 @@ export async function releaseWizard(options, dependencies = {}) {
   ) {
     throw new Error(`请先使用 gh auth login / gh auth switch 登录 ${OWNER}。`)
   }
-  if (
-    !/^((git@github\.com:)|(https:\/\/github\.com\/))ZhongYanZhiShi\/ArcRecall(?:\.git)?$/i.test(
-      read("git", ["remote", "get-url", "origin"])
-    )
-  ) {
-    throw new Error(`origin 必须指向 github.com/${REPOSITORY}。`)
+  const checkOrigin = () => {
+    const expected =
+      /^(git@github\.com:|https:\/\/github\.com\/)ZhongYanZhiShi\/ArcRecall(?:\.git)?$/i
+    for (const flags of [[], ["--push", "--all"]]) {
+      if (
+        !expected.test(read("git", ["remote", "get-url", ...flags, "origin"]))
+      )
+        throw new Error(
+          `origin 的读取和推送地址必须指向 github.com/${REPOSITORY}。`
+        )
+    }
   }
+  checkOrigin()
   read("pnpm", ["--version"])
   read("cargo", ["--version"])
   for (const key of ["TAURI_UPDATER_PUBLIC_KEY", "TAURI_SIGNING_PRIVATE_KEY"]) {
@@ -184,7 +212,9 @@ export async function releaseWizard(options, dependencies = {}) {
     if (remoteCommit !== head)
       throw new Error(`${tag} 的远端标签与 HEAD 不一致。`)
   }
-  assertDraft(getRelease(read, tag), tag)
+  assertDraft(getRelease(read, tag), tag, {
+    allowExisting: resume && Boolean(remoteTag),
+  })
   const notesFile = `.github/release-notes/${tag}.md`
   const notesPath = path.join(root, notesFile)
   let notes
@@ -218,8 +248,8 @@ export async function releaseWizard(options, dependencies = {}) {
   )
   log(
     resume
-      ? "将核对并推送 main / 标签，然后检查、打包和上传。"
-      : "将修改三个版本文件及 Cargo.lock，提交更新说明，推送 main / 标签，然后检查、打包和上传。"
+      ? "将核对提交和已验证产物。若无可用产物，将重新测试和打包，通过后再推送并续传。"
+      : "将先在本地提交版本与说明。全部测试、双版本打包及签名验证通过后，再原子推送 main 和标签并上传。"
   )
   if (!/^(y|yes)$/i.test((await ask("开始执行？[y/N]：")).trim())) {
     log("已取消，未修改版本文件、提交、推送或上传。")
@@ -232,6 +262,7 @@ export async function releaseWizard(options, dependencies = {}) {
   ) {
     throw new Error("准备期间分支或 HEAD 已变化，请重新运行。")
   }
+  let pushed = Boolean(remoteTag)
   try {
     if (!resume) {
       for (const [file, content] of edits)
@@ -251,7 +282,7 @@ export async function releaseWizard(options, dependencies = {}) {
         const changed = [
           read("git", ["diff", "--name-only"]),
           read("git", ["diff", "--cached", "--name-only"]),
-          read("git", ["ls-files", "--others", "--exclude-standard"]),
+          untrackedSource(),
         ]
           .join("\n")
           .split(/\r?\n/)
@@ -269,37 +300,53 @@ export async function releaseWizard(options, dependencies = {}) {
         "commit",
         "-m",
         `chore(release): prepare ${tag} metadata and release notes`,
+        "--",
+        ...files,
       ])
     }
-    clean()
-    if (!localTag) {
-      if (remoteTag) {
-        run("git", [
-          "fetch",
-          "--no-tags",
-          "origin",
-          `refs/tags/${tag}:refs/tags/${tag}`,
-        ])
-      } else run("git", ["tag", tag])
+    const isolateBuild = clean()
+    const prepared = read("git", ["rev-parse", "HEAD"])
+    const ref = `refs/tags/${tag}`
+    if (remoteTag && !localTag)
+      run("git", ["fetch", "--no-tags", "origin", `${ref}:${ref}`])
+    const pushSource = (tested) => {
+      clean()
+      checkOrigin()
+      if (
+        tested !== prepared ||
+        read("git", ["rev-parse", "HEAD"]) !== prepared ||
+        read("git", ["branch", "--show-current"]) !== "main"
+      )
+        throw new Error("测试期间分支或提交已变化，拒绝推送。")
+      const existing = read("git", ["tag", "--list", tag])
+      if (
+        existing &&
+        read("git", ["rev-parse", `${ref}^{commit}`]) !== prepared
+      )
+        throw new Error("版本标签与已测试提交不一致，拒绝推送。")
+      // Push the immutable tested object. A refused push leaves no new local tag.
+      const object = existing ? read("git", ["rev-parse", ref]) : prepared
+      log(`检查和验签全部通过，正在推送 ${prepared.slice(0, 12)} 和 ${tag}。`)
+      run("git", [
+        "push",
+        "--atomic",
+        "--no-follow-tags",
+        "origin",
+        `${prepared}:refs/heads/main`,
+        `${object}:${ref}`,
+      ])
+      pushed = true
+      if (!existing)
+        run("git", ["fetch", "--no-tags", "origin", `${ref}:${ref}`])
     }
-    if (
-      read("git", ["rev-parse", `refs/tags/${tag}^{commit}`]) !==
-      read("git", ["rev-parse", "HEAD"])
-    ) {
-      throw new Error("版本标签与 HEAD 不一致，拒绝推送。")
-    }
-    run("git", [
-      "push",
-      "--atomic",
-      "origin",
-      "HEAD:refs/heads/main",
-      `refs/tags/${tag}:refs/tags/${tag}`,
-    ])
     const publish = dependencies.release ?? releaseLocal
     publish(
       { tag, publish: Boolean(options.publish) },
       {
         root,
+        pushSource,
+        isolateBuild,
+        remoteTag: Boolean(remoteTag),
         execute: command,
         env,
         log,
@@ -309,7 +356,12 @@ export async function releaseWizard(options, dependencies = {}) {
     )
   } catch (error) {
     log(
-      `流程已停止，保留现有文件、提交和标签。修复错误并确保工作区干净后，可运行 pnpm release --tag ${tag}${options.publish ? " --publish" : ""} 继续；草稿已有附件时需先检查，也可在 GitHub 手动发布完整草稿。`
+      pushed
+        ? `${tag} 已推送。请保持该提交及标签不变，保留 artifacts 目录，重试时将核对并跳过已验证的附件。`
+        : "已保留本地进度。如需修复源码，请先提交修复，再用原版本号重试。"
+    )
+    log(
+      `继续命令：pnpm release --tag ${tag}${options.publish ? " --publish" : ""}`
     )
     throw error
   }
@@ -324,7 +376,7 @@ if (
     const args = process.argv.slice(2).filter((arg) => arg !== "--")
     if (args.includes("--help")) {
       console.log(
-        "用法：pnpm release [--tag vX.Y.Z] [--publish]\n输入版本号和更新说明，确认后自动提交版本文件、推送 main 和标签、检查、打包基础版与完整版、生成各自签名和 latest.json 并上传草稿。\n自动更新使用基础版；两版均覆盖安装并保留已有资源。\n--publish：五个附件上传并校验通过后，自动正式发布；预发布版本不会标记为 Latest。\n仅本地打包请使用 pnpm package。\n要求：Windows x64、干净的 main 分支、维护者 GitHub 登录和已有签名密钥。\n默认读取 ~/.tauri/arc-recall.key 及 .pub；密码隐藏输入；可沿用 TAURI_* 环境变量。\n失败后使用同一个 --tag 重试；不会移动标签或覆盖同名附件。"
+        "用法：pnpm release [--tag vX.Y.Z] [--publish]\n确认后先在本地提交版本文件和说明，运行全套测试、构建并验证两版签名，成功后才推送 main 和标签并上传草稿。\n自动更新使用基础版；两版均覆盖安装并保留已有资源。\n--publish：五个附件上传并校验通过后，自动正式发布；预发布版本不会标记为 Latest。\n仅本地打包请使用 pnpm package。\n要求：Windows x64、main 分支、维护者 GitHub 登录和已有签名密钥。\n默认读取 ~/.tauri/arc-recall.key 及 .pub；密码隐藏输入；可沿用 TAURI_* 环境变量。\n失败后使用同一个 --tag 重试；不会移动标签，已验证的附件可续传。"
       )
     } else {
       const options = parseArguments(args, { requireTag: false })

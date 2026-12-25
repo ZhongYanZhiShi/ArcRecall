@@ -70,8 +70,22 @@ pub(crate) async fn backup_policy_save(
     .map_err(|e| e.to_string())?
 }
 
-// An exclusive idle lease excludes imports, archive work, shutdown and updates throughout the worker.
-fn run(state: &AppState, force: bool) -> Result<bool, String> {
+pub(super) fn run(state: &AppState, force: bool) -> Result<bool, String> {
+    if !force {
+        // The first poll runs alongside startup. Reading a disabled/not-yet-due
+        // policy must not block the queue journal or other ordinary tasks.
+        let Ok(_check) = state.lifecycle.begin() else {
+            return Ok(false);
+        };
+        let _guard = state.data_maintenance.lock().map_err(|e| e.to_string())?;
+        let manager = BackupManager::open(&state.paths.root)?;
+        if !manager.status()?.due(crate::current_time_ms()) {
+            return Ok(false);
+        }
+    }
+
+    // Only the backup itself needs exclusive access. BackupManager::run checks
+    // the policy again under the lock in case it changed after the first read.
     let _lease = match state.lifecycle.reserve_idle_maintenance() {
         Ok(lease) => lease,
         Err(error) if force => return Err(error),
@@ -84,9 +98,6 @@ fn run(state: &AppState, force: bool) -> Result<bool, String> {
     crate::ensure_no_active_archive_task(state)?;
     let _guard = state.data_maintenance.lock().map_err(|e| e.to_string())?;
     let manager = BackupManager::open(&state.paths.root)?;
-    if !force && !manager.status()?.due(crate::current_time_ms()) {
-        return Ok(false);
-    }
     let dictionary = state.dictionary.lock().map_err(|e| e.to_string())?;
     let _history = state.history.lock().map_err(|e| e.to_string())?;
     let settings = state.settings.lock().map_err(|e| e.to_string())?;

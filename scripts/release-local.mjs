@@ -1,12 +1,19 @@
 import { spawnSync } from "node:child_process"
 import { uploadOptions } from "./release-network.mjs"
-import { createHash } from "node:crypto"
+import { checkRelease } from "./release-checks.mjs"
+import {
+  describeAssets,
+  verifyInstallers,
+  withReleaseTree,
+} from "./release-artifacts.mjs"
+import { uploadRelease } from "./release-github.mjs"
 import {
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs"
@@ -81,36 +88,52 @@ export function execute(command, args, options = {}) {
     arguments_ = entry.endsWith(".exe") ? args : [entry, ...args]
   }
   const upload =
-    command === "gh" && args[0] === "release" && args[1] === "upload"
+    command === "gh" &&
+    args[0] === "api" &&
+    args[1].startsWith("https://uploads.github.com/")
       ? uploadOptions({ ...process.env, ...options.env })
       : {}
+  const childEnv = {
+    ...process.env,
+    GH_HOST: "github.com",
+    GH_PROMPT_DISABLED: "1",
+    ...options.env,
+    ...upload.env,
+  }
+  if (
+    !(command === "pnpm" && args[1] === "tauri" && args[2] === "build") &&
+    !args.includes("./scripts/prepare-updater-config.ps1")
+  ) {
+    for (const key of Object.keys(childEnv))
+      if (/^TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?$/i.test(key))
+        delete childEnv[key]
+  }
   const result = spawnSync(executable, arguments_, {
-    timeout: upload.timeout ?? options.timeout,
+    timeout:
+      upload.timeout ??
+      options.timeout ??
+      (command === "gh" ? 60000 : undefined),
     cwd: options.cwd ?? ROOT,
-    env: {
-      ...process.env,
-      GH_HOST: "github.com",
-      GH_PROMPT_DISABLED: "1",
-      ...options.env,
-      ...upload.env,
-    },
+    env: childEnv,
+    input: options.input,
     encoding: "utf8",
     stdio: options.capture ? "pipe" : "inherit",
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   })
   if (result.error || result.status !== 0) {
-    if (upload.timeout) {
-      throw new Error(
-        `附件上传失败（${result.error?.code ?? result.status}）。本地产物已保留；请先核对草稿附件，勿直接覆盖。可用 ARC_RELEASE_UPLOAD_ROUTE=direct 或 proxy 切换网络路径，ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS 调整超时。`
-      )
-    }
     // Do not echo the environment or subprocess output: it may contain credentials.
-    throw new Error(
-      `${command} ${args[0] ?? ""} 执行失败（${result.error?.code ?? result.status}），发布已停止。`
+    const code = result.error?.code ?? result.status
+    const error = new Error(
+      upload.timeout
+        ? `附件上传失败（${code}）。可用 ARC_RELEASE_UPLOAD_ROUTE=direct 或 proxy 切换网络路径，ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS 调整超时。`
+        : `${command} ${args[0] ?? ""} 执行失败（${code}），发布已停止。`
     )
+    if (command === "gh" && /\(HTTP 502\)/.test(result.stderr ?? ""))
+      error.httpStatus = 502
+    throw error
   }
-  return result.stdout?.trim() ?? ""
+  return options.raw ? result.stdout : (result.stdout?.trim() ?? "")
 }
 
 function isRecord(value) {
@@ -187,10 +210,13 @@ export function getRelease(read, tag) {
   const pages = JSON.parse(
     read("gh", ["api", `repos/${REPOSITORY}/releases`, "--paginate", "--slurp"])
   )
-  return pages.flat().find((release) => release.tag_name === tag) ?? null
+  const matches = pages.flat().filter((release) => release.tag_name === tag)
+  if (matches.length > 1)
+    throw new Error(`${tag} 存在多个 Release，无法确定应操作的草稿。`)
+  return matches[0] ?? null
 }
 
-export function assertDraft(release, tag) {
+export function assertDraft(release, tag, { allowExisting = false } = {}) {
   const version = versionFromTag(tag)
   // Also reject assets from the old single-edition release workflow.
   const names = [
@@ -205,12 +231,13 @@ export function assertDraft(release, tag) {
     )
   }
   if (
+    !allowExisting &&
     release?.assets.some((asset) =>
       names.some((name) => [name, `${name}.sig`].includes(asset.name))
     )
   ) {
     throw new Error(
-      "草稿中已有同名 Windows 安装包或签名。请先检查并手动移除需要重传的草稿资产。"
+      "草稿中已有同名 Windows 安装包或签名，未找到匹配的本地发布进度。为防止覆盖，已停止。"
     )
   }
 }
@@ -235,6 +262,16 @@ export function releaseLocal(options, dependencies = {}) {
   )
   if (env.GITHUB_ACTIONS === "true") {
     throw new Error("此命令只允许本机手动执行，不用于 GitHub Actions。")
+  }
+  if (dependencies.isolateBuild) {
+    return withReleaseTree(root, run, log, (tree) =>
+      releaseLocal(options, {
+        ...dependencies,
+        isolateBuild: false,
+        root: tree,
+        workspace: root,
+      })
+    )
   }
 
   log(`检查本地发布：${options.tag} / ${PLATFORM}`)
@@ -261,14 +298,14 @@ export function releaseLocal(options, dependencies = {}) {
       throw new Error(`origin 必须指向 github.com/${REPOSITORY}。`)
     }
   }
-  const assertSource = () => {
+  const assertSource = (requireTag = !dependencies.pushSource) => {
     if (read("git", ["status", "--porcelain", "--untracked-files=normal"])) {
       throw new Error(
         "工作区有未提交改动。请提交发布代码和说明，并在干净工作区检出待发布标签后重试。"
       )
     }
     const commit = read("git", ["rev-parse", "HEAD"])
-    if (options.packageOnly) return commit
+    if (options.packageOnly || !requireTag) return commit
     if (
       commit !== read("git", ["rev-parse", `refs/tags/${options.tag}^{commit}`])
     ) {
@@ -290,7 +327,9 @@ export function releaseLocal(options, dependencies = {}) {
     }
     return commit
   }
-  const commit = assertSource()
+  const commit = assertSource(
+    !dependencies.pushSource || dependencies.remoteTag
+  )
   const packageVersion = json("package.json").version
   const tauriVersion = json("src-tauri/tauri.conf.json").version
   const cargoVersion = /^version\s*=\s*"([^"]+)"/m.exec(
@@ -320,10 +359,32 @@ export function releaseLocal(options, dependencies = {}) {
 
   const names = installerNames(version)
   const assetNames = names.flatMap((name) => [name, `${name}.sig`])
+  const publicKey = env.TAURI_UPDATER_PUBLIC_KEY.trim()
+  if (
+    !options.packageOnly &&
+    publicKey !==
+      json("src-tauri/tauri.conf.json").plugins?.updater?.pubkey?.trim()
+  )
+    throw new Error("发布公钥与应用内置公钥不一致，已停止。")
+  const workspace = dependencies.workspace ?? root
+  const outputRoot = path.join(workspace, "artifacts")
+  const stateFile = path.join(
+    outputRoot,
+    `resume-${options.tag}-${commit}.json`
+  )
+  const resume =
+    !options.packageOnly &&
+    (!dependencies.pushSource || dependencies.remoteTag) &&
+    existsSync(stateFile)
+      ? JSON.parse(readFileSync(stateFile, "utf8"))
+      : null
   const initialRelease = options.packageOnly
     ? null
     : getRelease(read, options.tag)
-  if (!options.packageOnly) assertDraft(initialRelease, options.tag)
+  if (!options.packageOnly)
+    assertDraft(initialRelease, options.tag, { allowExisting: !!resume })
+  if (resume?.id && initialRelease && resume.id !== initialRelease.id)
+    throw new Error("草稿 ID 与上次发布进度不一致。")
   log(
     `源码：${commit}；目标：${options.packageOnly ? "仅生成本地发布文件" : options.publish ? "上传完整附件后自动发布" : "上传草稿"}。`
   )
@@ -332,30 +393,90 @@ export function releaseLocal(options, dependencies = {}) {
     return
   }
 
-  run("pnpm", ["install", "--frozen-lockfile"])
-  for (const check of ["format:check", "lint", "typecheck", "test"])
-    run("pnpm", [check])
-  // Both checks and builds use their own cache, leaving running development apps alone.
-  const targetDirectory = path.join(root, "target", "local-release")
-  const cargoEnvironment = { env: { CARGO_TARGET_DIR: targetDirectory } }
-  run("cargo", ["fmt", "--all", "--", "--check"])
-  run(
-    "cargo",
-    [
-      "clippy",
-      "--workspace",
-      "--all-targets",
-      "--all-features",
-      "--",
-      "-D",
-      "warnings",
-    ],
-    cargoEnvironment
-  )
-  run(
-    "cargo",
-    ["test", "--workspace", "--all-targets", "--all-features"],
-    cargoEnvironment
+  const verify = dependencies.verifyInstallers ?? verifyInstallers
+  const filesFor = (dir) => describeAssets(dir, [...assetNames, "latest.json"])
+  function upload(output, draft, previousManifest, files) {
+    const assertPublishedSource = () => {
+      if (assertSource(true) !== commit)
+        throw new Error("草稿或源码已变化，停止发布。")
+    }
+    const remember = (id) => {
+      const temporary = stateFile + ".tmp"
+      writeFileSync(
+        temporary,
+        JSON.stringify(
+          {
+            id,
+            directory: path.basename(output),
+            files,
+            previousManifest,
+          },
+          null,
+          2
+        )
+      )
+      renameSync(temporary, stateFile)
+    }
+    remember(resume?.id ?? draft?.id)
+    if (!resume) dependencies.pushSource?.(commit)
+    assertPublishedSource()
+    uploadRelease({
+      run,
+      repo: REPOSITORY,
+      tag: options.tag,
+      commit,
+      notes,
+      output,
+      files,
+      draft,
+      resumeId: resume?.id,
+      previousManifest,
+      publish: options.publish,
+      assertSource: assertPublishedSource,
+      remember,
+      find: () => getRelease(read, options.tag),
+      log,
+      sleep: dependencies.sleep,
+    })
+    if (options.publish) {
+      log(
+        `已${prerelease ? "发布预发布版本" : "正式发布"}：https://github.com/${REPOSITORY}/releases/tag/${options.tag}`
+      )
+      rmSync(stateFile, { force: true })
+    } else log(`已上传并验证草稿，尚未正式发布。本地产物：${output}`)
+    return output
+  }
+  if (resume) {
+    if (
+      typeof resume.directory !== "string" ||
+      path.basename(resume.directory) !== resume.directory ||
+      !resume.directory.startsWith(`release-${options.tag}-`)
+    )
+      throw new Error("发布进度目录无效。")
+    const dir = path.join(outputRoot, resume.directory)
+    const files = filesFor(dir)
+    if (JSON.stringify(files) !== JSON.stringify(resume.files))
+      throw new Error("本地发布文件已改变，拒绝续传。")
+    verify(dir, names, version, publicKey)
+    const manifest = JSON.parse(
+      readFileSync(path.join(dir, "latest.json"), "utf8")
+    )
+    const expected = mergeUpdaterManifest(manifest, {
+      version,
+      notes,
+      assetName: names[0],
+      signature: readFileSync(path.join(dir, names[0] + ".sig"), "utf8"),
+    })
+    if (JSON.stringify(manifest) !== JSON.stringify(expected))
+      throw new Error("待续传的更新清单与安装包或版本说明不匹配。")
+    log(`已核对远端标签、提交和签名，复用上次通过测试的产物：${dir}`)
+    return upload(dir, initialRelease, resume.previousManifest, files)
+  }
+  const targetDirectory = checkRelease(
+    run,
+    workspace,
+    options.packageOnly ? null : (json("package.json").scripts ?? {}),
+    env
   )
   run("pnpm", ["engine-bundle:prepare"])
   run("powershell.exe", [
@@ -366,7 +487,6 @@ export function releaseLocal(options, dependencies = {}) {
     "./scripts/prepare-updater-config.ps1",
   ])
 
-  const outputRoot = path.join(root, "artifacts")
   mkdirSync(outputRoot, { recursive: true })
   const output = mkdtempSync(
     path.join(
@@ -412,6 +532,7 @@ export function releaseLocal(options, dependencies = {}) {
   }
   if (assertSource() !== commit)
     throw new Error("构建期间源码发生变化，拒绝上传。")
+  verify(output, names, version, publicKey)
 
   // Application updates reuse deployed tools and retained offline resources.
   const signature = readFileSync(path.join(output, `${names[0]}.sig`), "utf8")
@@ -442,116 +563,42 @@ export function releaseLocal(options, dependencies = {}) {
       "构建期间 Release 已变化，请检查草稿后重试；不要同时发布同一版本。"
     )
   }
-  const hasManifest = currentRelease?.assets.some(
+  const existing = currentRelease?.assets.find(
     (asset) => asset.name === "latest.json"
   )
-  if (hasManifest) {
+  let previousManifest
+  if (existing) {
+    if (
+      !Number.isSafeInteger(existing.id) ||
+      existing.id <= 0 ||
+      existing.state !== "uploaded"
+    )
+      throw new Error("草稿中的 latest.json 尚未上传完毕。")
     const previousManifestPath = path.join(output, "previous-latest.json")
-    run("gh", [
-      "release",
-      "download",
-      options.tag,
-      "--repo",
-      REPOSITORY,
-      "--pattern",
-      "latest.json",
-      "--output",
-      previousManifestPath,
-    ])
-    writeManifest(JSON.parse(readFileSync(previousManifestPath, "utf8")))
+    const contents = run(
+      "gh",
+      [
+        "api",
+        `repos/${REPOSITORY}/releases/assets/${existing.id}`,
+        "-H",
+        "Accept: application/octet-stream",
+      ],
+      { capture: true, raw: true, timeout: 30000 }
+    )
+    writeFileSync(previousManifestPath, contents)
+    const [downloaded] = describeAssets(output, ["previous-latest.json"])
+    if (
+      downloaded.digest !== existing.digest ||
+      downloaded.size !== existing.size
+    )
+      throw new Error("草稿中的 latest.json 校验失败，拒绝覆盖。")
+    previousManifest = { id: existing.id, digest: existing.digest }
+    writeManifest(JSON.parse(contents))
     rmSync(previousManifestPath)
   }
-  if (!currentRelease) {
-    run("gh", [
-      "release",
-      "create",
-      options.tag,
-      "--repo",
-      REPOSITORY,
-      "--draft",
-      "--verify-tag",
-      "--title",
-      `ArcRecall ${options.tag}`,
-      "--notes-file",
-      notesPath,
-      ...(prerelease ? ["--prerelease"] : []),
-    ])
-  }
-  const draft = options.publish ? getRelease(read, options.tag) : null
-  if (options.publish) {
-    if (!draft?.id || (currentRelease && draft.id !== currentRelease.id))
-      throw new Error("无法确认待上传的草稿，已停止发布。")
-    assertDraft(draft, options.tag)
-  }
-  run("gh", [
-    "release",
-    "upload",
-    options.tag,
-    ...assetNames.map((name) => path.join(output, name)),
-    "--repo",
-    REPOSITORY,
-  ])
-  run("gh", [
-    "release",
-    "upload",
-    options.tag,
-    manifestPath,
-    "--repo",
-    REPOSITORY,
-    ...(hasManifest ? ["--clobber"] : []),
-  ])
-  if (options.publish) {
-    const uploaded = getRelease(read, options.tag)
-    if (
-      !draft?.id ||
-      uploaded?.id !== draft.id ||
-      !uploaded.draft ||
-      uploaded.prerelease !== prerelease ||
-      assertSource() !== commit
-    ) {
-      throw new Error("上传期间草稿或源码已变化，未执行正式发布。")
-    }
-    // Require both installers, both signatures and the updater manifest.
-    for (const name of [...assetNames, "latest.json"]) {
-      const contents = readFileSync(path.join(output, name))
-      const assets = uploaded.assets.filter((asset) => asset.name === name)
-      const digest = `sha256:${createHash("sha256").update(contents).digest("hex")}`
-      if (
-        assets.length !== 1 ||
-        assets[0].state !== "uploaded" ||
-        assets[0].size !== contents.length ||
-        assets[0].digest !== digest
-      ) {
-        throw new Error(
-          `草稿附件 ${name} 未通过完整性校验，保留草稿，未正式发布。`
-        )
-      }
-    }
-    run("gh", [
-      "release",
-      "edit",
-      options.tag,
-      "--repo",
-      REPOSITORY,
-      "--draft=false",
-      "--verify-tag",
-      `--latest=${!prerelease}`,
-    ])
-    const published = getRelease(read, options.tag)
-    if (
-      published?.id !== draft.id ||
-      published.draft !== false ||
-      published.prerelease !== prerelease
-    )
-      throw new Error("未能确认正式发布结果，请检查 GitHub Release 状态。")
-    log(
-      `已${prerelease ? "发布预发布版本" : "正式发布"}：https://github.com/${REPOSITORY}/releases/tag/${options.tag}`
-    )
-    return output
-  }
-  log(`已上传到草稿，尚未正式发布。本地产物：${output}`)
-  log(`请在 https://github.com/${REPOSITORY}/releases 核对资产并手动发布。`)
-  return output
+  const files = filesFor(output)
+  if (assertSource() !== commit) throw new Error("推送前源码发生变化。")
+  return upload(output, currentRelease, previousManifest, files)
 }
 
 if (

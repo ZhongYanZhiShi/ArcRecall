@@ -18,9 +18,14 @@ try {
         $entryArgs += @('--tag', "v$version")
     }
 
-    $changes = & git status --porcelain --untracked-files=normal
+    $changes = & git status --porcelain --untracked-files=no
     if ($LASTEXITCODE -ne 0) { throw '无法读取 Git 状态。' }
-    if ($changes) { throw '请先提交业务代码和打包发布脚本，再运行命令；不会自动提交无关改动。' }
+    $filters = if ($packageOnly) { @('.') } else { @('.', ':(exclude)assets/**') }
+    $untracked = & git ls-files --others --exclude-standard -- @filters
+    if ($LASTEXITCODE -ne 0) { throw '无法检查未跟踪文件。' }
+    if ($changes -or $untracked) {
+        throw '请先提交业务代码和打包发布脚本，再运行命令；不会自动提交无关改动。'
+    }
 
     . (Join-Path $PSScriptRoot 'prepare-release-environment.ps1')
     Initialize-ReleaseEnvironment

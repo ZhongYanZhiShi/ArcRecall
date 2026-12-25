@@ -576,6 +576,63 @@ mod tests {
     }
 
     #[test]
+    fn checking_a_disabled_backup_schedule_allows_the_startup_queue_to_load() {
+        use std::time::{Duration, Instant};
+        use tauri::Manager;
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = test_state(directory.path());
+        let lifecycle = Arc::clone(&state.lifecycle);
+        let maintenance = Arc::clone(&state.data_maintenance);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+
+        // Hold the policy read open so startup always overlaps the scheduled check.
+        let guard = maintenance.lock().unwrap();
+        let handle = app.handle().clone();
+        let check = std::thread::spawn(move || {
+            crate::backup_management_commands::run(&handle.state(), false)
+        });
+        let start = Instant::now();
+        while !lifecycle.update_blocked() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        let journal = tauri::async_runtime::block_on(crate::recovery_queue_load(app.state()));
+        drop(guard);
+        assert!(!check.join().unwrap().unwrap());
+        journal.unwrap();
+        assert!(!lifecycle.update_blocked());
+    }
+
+    #[test]
+    fn scheduled_backup_waits_for_idle_then_runs_once_when_due() {
+        use crate::backup_management_commands::run;
+        use arc_recall_core::backup_management::{BackupManager, BackupPolicy};
+
+        let directory = tempfile::tempdir().unwrap();
+        let state = test_state(directory.path());
+        let manager = BackupManager::open(directory.path()).unwrap();
+        manager
+            .configure(BackupPolicy {
+                enabled: true,
+                directory: Some(directory.path().join("backups")),
+                ..Default::default()
+            })
+            .unwrap();
+        let task = state.lifecycle.begin().unwrap();
+        assert!(!run(&state, false).unwrap());
+        assert!(run(&state, true).is_err());
+        assert!(manager.list().unwrap().is_empty());
+        drop(task);
+        assert!(run(&state, false).unwrap());
+        assert!(!run(&state, false).unwrap());
+        assert_eq!(manager.list().unwrap().len(), 1);
+    }
+
+    #[test]
     fn backup_command_blocks_updates_and_shutdown_until_native_worker_finishes() {
         use std::time::{Duration, Instant};
         use tauri::Manager;

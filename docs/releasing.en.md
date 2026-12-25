@@ -4,7 +4,7 @@
 
 On Windows x64, follow the [local development instructions](../CONTRIBUTING.en.md#local-development), then open PowerShell at the repository root.
 
-> Use `pnpm package` for local signed installers. Even in draft mode, `pnpm release` pushes commits and a tag after confirmation.
+> Use `pnpm package` for local signed installers. Even in draft mode, `pnpm release` pushes commits and a tag once all tests and both installer checks pass.
 
 ## Prepare signing keys
 
@@ -46,9 +46,14 @@ The wizard skips the footer only when the notes already end with the current tem
 
 ## Release on GitHub
 
-`pnpm release` requires Windows x64, a clean `main` branch, a signed-in GitHub maintainer account and existing signing keys. After confirmation, the wizard commits version files, pushes `main` and the tag, runs checks, builds both editions and uploads a GitHub draft by default. Adding `--publish` publishes the release after all five assets pass verification.
+On Windows x64, sign in to the maintainer account with the GitHub CLI. Have WebView2, PowerShell 7 (`pwsh`), 7-Zip and the existing signing keys ready. Switch to `main` and commit source and staged changes. If only untracked material under `assets/` remains, the wizard builds from a separate worktree and leaves those files out of the commit and installers.
 
-Sign in with the GitHub CLI. Review the version, [release notes](#write-release-notes) and release mode in the wizard. Prereleases are not marked as Latest.
+Run `pnpm release` and review the version, [release notes](#write-release-notes) and release mode. After confirmation, the wizard performs the following steps.
+
+1. Commit version files and release notes locally.
+2. Install locked dependencies and run formatting, lint, type checks, frontend and Rust tests, browser tests and every `test:desktop` suite. The upgrade test uses a temporary key and installation directory. Rust tests default to two threads unless `RUST_TEST_THREADS` is set. Cargo respects `#[ignore]` for specialized tests that require extra engines or a GPU setup.
+3. Build Basic and Full, verify both signatures against the embedded public key and generate `latest.json` for Basic. Recheck the source and commit, then push `main` and the release tag atomically. Other tags stay local even when `push.followTags` is enabled.
+4. Use the draft ID returned by GitHub to upload both installers and signatures, then the manifest. Verify upload status, size and SHA-256 for each asset. The default leaves a draft. With `--publish`, the wizard publishes after all five assets pass verification and checks the published result. Prereleases are never marked as Latest.
 
 ## Troubleshooting
 
@@ -72,7 +77,9 @@ Set `ARC_RELEASE_CPU` to `default` to skip selection or `efficiency` to require 
 
 `ARC_RELEASE_UPLOAD_ROUTE` defaults to `auto`. An unauthenticated direct probe of `uploads.github.com` runs for up to 12 seconds. On success, only the upload process adds the host to `NO_PROXY`, preserving existing exceptions and other API proxy settings. On failure, the existing network settings apply. Use `direct` to stop if the probe fails or `proxy` to skip probing and keep existing settings. A successful probe does not guarantee upload speed.
 
-Each asset has a 600-second timeout. Set `ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS` to 60–7200 seconds to override it. On failure or timeout, local artifacts and the draft remain available. The script does not publish or overwrite existing assets. Compare the draft with the printed artifact directory and use `gh release upload` for missing files. Verify the sizes and SHA-256 hashes of all five assets and check the update manifest before publishing. Avoid rebuilding or using `--clobber` before verification.
+Each asset has a 600-second timeout. Set `ARC_RELEASE_UPLOAD_TIMEOUT_SECONDS` to 60–7200 seconds to override it. If a draft or asset is temporarily unavailable, the wizard retries reads after 1, 2, 4, 8 and 15 seconds. If the create response is lost or lacks an ID, it looks up the draft by tag.
+
+After an interrupted upload the wizard checks the remote state, skips matching assets and makes up to three upload attempts per missing file. After HTTP 502 it can remove a zero-byte `starter` placeholder with no digest for that exact file in the same draft before retrying. If verification remains inconclusive, it keeps the draft and local artifacts.
 
 This example requires efficiency cores and a direct connection and sets a 20-minute timeout per asset.
 
@@ -85,4 +92,14 @@ pnpm release
 
 ### Resume an interrupted release
 
-Check existing commits, tags and draft assets first. After fixing the issue and cleaning the working tree, resume the wizard with `pnpm release --tag vX.Y.Z`, substituting the original tag. If only assets are missing, upload them as described above.
+Replace `vX.Y.Z` with the original version. Omit `--publish` to keep a draft.
+
+```powershell
+pnpm release --tag vX.Y.Z --publish
+```
+
+- **Tests or packaging failed.** The version commit stays local and the wizard has not pushed a new tag. Commit the fix and rerun the same version to repeat all checks and builds without another version bump.
+- **Upload interrupted after the push.** Keep `artifacts/release-vX.Y.Z-*` and `artifacts/resume-vX.Y.Z-<commit>.json`. The wizard checks the commit, tag, draft ID, file digests and signatures before reusing the tested files. The same command can publish a previously verified draft.
+- **A conflict stopped the release.** Check the commit, draft and conflicting assets. Avoid moving a pushed tag or overwriting unidentified files. The wizard leaves published releases untouched.
+
+After the temporary worktree is removed, browser and desktop test evidence remains in the original project's `test-results/release-ui/` and `test-results/test-desktop*/` directories. Retries reuse the build caches in `target/local-release/` and `src-tauri/target/native-e2e/`.

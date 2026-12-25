@@ -20,6 +20,7 @@ async function setup(page, overrides = {}) {
         ...overrides,
       },
       calls: [],
+      manualChecks: 0,
       failDownload: false,
       failCheck: false,
       failSettings: false,
@@ -89,6 +90,7 @@ async function setup(page, overrides = {}) {
           return snapshot
         }
         if (command === "app_update_check") {
+          if (args.reason === "manual") state.manualChecks++
           if (state.status.holdCheck)
             await new Promise((resolve) => {
               state.finishCheck = resolve
@@ -96,7 +98,9 @@ async function setup(page, overrides = {}) {
           if (state.failCheck) {
             state.status.phase = "error"
             state.status.error = "网络暂时不可用"
-            throw new Error(state.status.error)
+            // Tauri rejects Result<(), String> with the string itself. An Error
+            // adds a prefix until the next background status poll.
+            throw state.status.error
           }
           if (args.reason === "manual") {
             state.status.error = null
@@ -535,11 +539,11 @@ test("设置页内检查更新并展示失败重试", async ({ page }) => {
   const panel = page.getByRole("tabpanel", { name: "常规", exact: true })
   await page.evaluate(() => {
     window.updateTest.failCheck = true
-    window.updateTest.calls = []
   })
   await panel.getByRole("button", { name: "检查更新", exact: true }).click()
   await expect(panel.getByText("更新未完成，当前版本仍可使用。")).toBeVisible()
   await expect(panel.getByText("网络暂时不可用", { exact: true })).toBeVisible()
+  expect(await page.evaluate(() => window.updateTest.manualChecks)).toBe(1)
   await panel
     .locator('[data-slot="card"]')
     .filter({ has: page.locator("#auto-update") })
@@ -549,16 +553,7 @@ test("设置页内检查更新并展示失败重试", async ({ page }) => {
   })
   await panel.getByRole("button", { name: "重新尝试", exact: true }).click()
   await expect(panel.getByText("当前已是最新版本。")).toBeVisible()
-  await expect
-    .poll(() =>
-      page.evaluate(
-        () =>
-          window.updateTest.calls.filter(
-            (command) => command === "app_update_check"
-          ).length
-      )
-    )
-    .toBe(2)
+  expect(await page.evaluate(() => window.updateTest.manualChecks)).toBe(2)
   await expect(page.getByRole("dialog")).toHaveCount(0)
 })
 

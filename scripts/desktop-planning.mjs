@@ -103,6 +103,11 @@ export async function verifyPlanning({
   )
   await page.keyboard.press("Escape")
   await page.getByRole("button", { name: "解压", exact: true }).click()
+  // The preceding recovery leaves the completion view open.
+  await page
+    .locator("details:not([open]) > summary")
+    .filter({ hasText: /^更多工具$/ })
+    .click()
   await page.getByRole("button", { name: "处理预设", exact: true }).click()
   const dialog = page.getByRole("dialog", { name: "处理预设", exact: true })
   await dialog.getByRole("combobox", { name: "已保存预设" }).click()

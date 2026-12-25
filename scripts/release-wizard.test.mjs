@@ -1,9 +1,11 @@
 import assert from "node:assert/strict"
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs"
 import os from "node:os"
@@ -11,6 +13,7 @@ import path from "node:path"
 import test from "node:test"
 
 import { execute } from "./release-local.mjs"
+import { withReleaseTree } from "./release-artifacts.mjs"
 import {
   compareVersions,
   releaseWizard,
@@ -82,6 +85,8 @@ function fixture(t, overrides = {}) {
       return JSON.stringify([overrides.draft ? [overrides.draft] : []])
     }
     if (program === "git") {
+      if (args[0] === "remote" && args.includes("--push") && overrides.pushUrl)
+        return overrides.pushUrl
       if (args[0] === "remote" && args[1] === "get-url")
         return "git@github.com:ZhongYanZhiShi/ArcRecall.git"
       return execute(program, args, { ...options, capture: true })
@@ -120,12 +125,19 @@ function fixture(t, overrides = {}) {
           assert.ok(answers.length, `Unexpected prompt: ${question}`)
           return answers.shift()
         },
-        release: (options) => {
+        release: (options, dependencies) => {
           const { tag } = options
+          const head = git(["rev-parse", "HEAD"])
+          if (overrides.buildFailure) throw new Error("build failed")
+          overrides.afterBuild?.({ git, write, dependencies })
+          dependencies.pushSource(head)
+          if (overrides.uploadFailure) throw new Error("upload failed")
           releaseOptions.push(options)
           published++
-          const head = git(["rev-parse", "HEAD"])
-          assert.equal(git(["status", "--porcelain"]), "")
+          assert.equal(
+            git(["status", "--porcelain", "--untracked-files=no"]),
+            ""
+          )
           assert.equal(git(["rev-parse", `refs/tags/${tag}^{commit}`]), head)
           assert.ok(
             git(["ls-remote", "origin", `refs/tags/${tag}`]).startsWith(head)
@@ -133,7 +145,6 @@ function fixture(t, overrides = {}) {
           assert.ok(
             git(["ls-remote", "origin", "refs/heads/main"]).startsWith(head)
           )
-          if (overrides.buildFailure) throw new Error("build failed")
         },
       }),
   }
@@ -198,10 +209,23 @@ test("回车采用建议版本，提交并推送 main 和标签，默认交给�
     [
       "push",
       "--atomic",
+      "--no-follow-tags",
       "origin",
-      "HEAD:refs/heads/main",
-      "refs/tags/v0.1.2:refs/tags/v0.1.2",
+      f.git(["rev-parse", "HEAD"]) + ":refs/heads/main",
+      f.git(["rev-parse", "HEAD"]) + ":refs/tags/v0.1.2",
     ]
+  )
+})
+
+test("即使 Git 默认跟随附注标签也仅推送本次已测版本", async (t) => {
+  const f = fixture(t)
+  f.git(["config", "push.followTags", "true"])
+  f.git(["tag", "-a", "unrelated", "-m", "Unrelated local work"])
+  await f.run()
+  assert.equal(f.git(["ls-remote", "origin", "refs/tags/unrelated"]), "")
+  assert.match(
+    f.git(["ls-remote", "origin", "refs/tags/v0.1.2"]),
+    /refs\/tags\/v0\.1\.2$/
   )
 })
 
@@ -274,7 +298,7 @@ test("确认期间新增源码改动不会被发布提交包含", async (t) => {
   )
 })
 
-test("推送失败保留本地提交和标签，重试不重复升版或提交", async (t) => {
+test("推送失败仅保留本地提交，重试不重复升版或提交", async (t) => {
   let failPush = true
   const f = fixture(t, {
     answers: ["修复问题", ".", "y", "y"],
@@ -284,6 +308,7 @@ test("推送失败保留本地提交和标签，重试不重复升版或提交",
   await assert.rejects(f.run(), /simulated failure/)
   const commit = f.git(["rev-parse", "HEAD"])
   assert.notEqual(commit, f.initial)
+  assert.equal(f.git(["tag", "--list"]), "")
   assert.equal(f.published, 0)
   failPush = false
   await f.run()
@@ -292,11 +317,164 @@ test("推送失败保留本地提交和标签，重试不重复升版或提交",
   assert.equal(f.published, 1)
 })
 
-test("打包失败后保留可重试的版本，不撤销远端标签", async (t) => {
-  const f = fixture(t, { buildFailure: true })
+test("打包失败时没有本地或远端标签，可在修复后用同一个版本重试", async (t) => {
+  const options = { buildFailure: true, answers: ["修复问题", ".", "y", "y"] }
+  const f = fixture(t, options)
   await assert.rejects(f.run(), /build failed/)
-  assert.ok(f.git(["ls-remote", "origin", "refs/tags/v0.1.2"]))
+  assert.equal(f.git(["ls-remote", "origin", "refs/tags/v0.1.2"]), "")
+  assert.equal(f.git(["tag", "--list"]), "")
+  assert.ok(
+    f.git(["ls-remote", "origin", "refs/heads/main"]).startsWith(f.initial)
+  )
   assert.equal(f.git(["status", "--porcelain"]), "")
+  f.write("fix.txt", "fixed")
+  f.git(["add", "fix.txt"])
+  f.git(["commit", "-m", "Fix failing check"])
+  const fixed = f.git(["rev-parse", "HEAD"])
+  options.buildFailure = false
+  await f.run()
+  assert.equal(f.git(["rev-parse", "v0.1.2"]), fixed)
+  assert.equal(f.git(["rev-list", "--count", "HEAD"]), "3")
+})
+
+test("测试期间 HEAD 变化会在推送之前停止", async (t) => {
+  const f = fixture(t, {
+    afterBuild: ({ git }) =>
+      git(["commit", "--allow-empty", "-m", "Concurrent commit"]),
+  })
+  await assert.rejects(f.run(), /测试期间/)
+  assert.equal(f.git(["ls-remote", "origin", "refs/tags/v0.1.2"]), "")
+  assert.ok(
+    f.git(["ls-remote", "origin", "refs/heads/main"]).startsWith(f.initial)
+  )
+})
+
+test("测试期间远端出现同名标签时原子推送失败，main 和已有标签均保持原提交", async (t) => {
+  const f = fixture(t, {
+    afterBuild: ({ git }) => git(["push", "origin", "HEAD~1:refs/tags/v0.1.2"]),
+  })
+  await assert.rejects(f.run(), /git push/)
+  for (const ref of ["refs/heads/main", "refs/tags/v0.1.2"])
+    assert.equal(f.git(["ls-remote", "origin", ref]), `${f.initial}\t${ref}`)
+  assert.equal(f.git(["tag", "--list"]), "")
+  assert.equal(f.published, 0)
+})
+
+test("推送目标在检查后改变时不写入任何远端", async (t) => {
+  const options = {
+    afterBuild: () => {
+      options.pushUrl = "https://example.invalid/other.git"
+    },
+  }
+  const f = fixture(t, options)
+  await assert.rejects(f.run(), /推送地址/)
+  assert.equal(f.git(["ls-remote", "origin", "refs/tags/v0.1.2"]), "")
+  assert.ok(!f.calls.some(({ args }) => args[0] === "push"))
+})
+
+test("推送后网络故障时提示保持原提交并保留发布参数", async (t) => {
+  const f = fixture(t, { uploadFailure: true })
+  await assert.rejects(f.run({ tag: "v0.1.2", publish: true }), /upload failed/)
+  assert.match(f.messages.at(-2), /保持该提交及标签不变/)
+  assert.match(f.messages.at(-1), /pnpm release --tag v0\.1\.2 --publish/)
+})
+
+test("未跟踪的素材保留在本地并触发隔离构建", async (t) => {
+  const f = fixture(t, {
+    afterBuild: ({ dependencies }) =>
+      assert.equal(dependencies.isolateBuild, true),
+  })
+  f.write("assets/brand/icon.svg", "tracked")
+  f.git(["add", "assets/brand/icon.svg"])
+  f.git(["commit", "-m", "Track artwork"])
+  const design = "assets/brand/[测试分组] 中文目录/design.txt"
+  f.write(design, "local concept")
+  await f.run()
+  assert.equal(
+    f.git(["ls-tree", "-r", "--name-only", "v0.1.2", "assets"]),
+    "assets/brand/icon.svg"
+  )
+  assert.equal(readFileSync(path.join(f.root, design), "utf8"), "local concept")
+  f.write("assets/brand/icon.svg", "changed")
+  await assert.rejects(f.run(), /未提交改动/)
+  f.git(["add", "assets/brand/icon.svg"])
+  await assert.rejects(f.run(), /未提交改动/)
+})
+
+test("独立工作树只复用清单中的引擎文件，构建失败也能清理长路径", (t) => {
+  const f = fixture(t)
+  const cache = "src-tauri/resources/engine-bundle/windows-x86_64"
+  f.write(
+    ".gitignore",
+    "artifacts/\nnode_modules/\nsrc-tauri/resources/engine-bundle/\n"
+  )
+  f.write(
+    "third-party/engine-bundle/windows-x86_64/manifest.json",
+    JSON.stringify({
+      resources: [{ relativePath: "packages/test.zip" }],
+    })
+  )
+  f.git(["add", ".gitignore", "third-party"])
+  f.git(["commit", "-m", "Test resource manifest"])
+  f.write(cache + "/packages/test.zip", "cached")
+  f.write(cache + "/extra.txt", "local")
+  f.write("assets/untracked.txt", "private")
+  let temporary
+  assert.throws(
+    () =>
+      withReleaseTree(
+        f.root,
+        (_cmd, args) => f.git(args),
+        assert.fail,
+        (tree, output) => {
+          temporary = tree
+          assert.equal(
+            readFileSync(path.join(tree, cache, "packages/test.zip"), "utf8"),
+            "cached"
+          )
+          assert.ok(!existsSync(path.join(tree, cache, "extra.txt")))
+          assert.ok(!existsSync(path.join(tree, "assets/untracked.txt")))
+          writeFileSync(path.join(output, "keep.txt"), "output")
+          const deep = path.join(tree, "node_modules", "module/".repeat(42))
+          mkdirSync(deep, { recursive: true })
+          writeFileSync(path.join(deep, "fixture.txt"), "temporary")
+          throw new Error("intentional build failure")
+        }
+      ),
+    /intentional build failure/
+  )
+  assert.ok(!existsSync(temporary))
+  assert.ok(existsSync(path.join(f.root, "artifacts/keep.txt")))
+  assert.equal(
+    f.git(["worktree", "list", "--porcelain"]).split("worktree ").length,
+    2
+  )
+})
+
+test("Git 成功注销工作树后清理残留的 pnpm 目录链接，保留链接目标", (t) => {
+  const f = fixture(t)
+  f.write("shared/keep.txt", "keep")
+  const tree = withReleaseTree(
+    f.root,
+    (_command, args) => {
+      if (!args.includes("remove")) return
+      // Git for Windows can report success while leaving directory junctions.
+      const modules = path.join(args.at(-1), "node_modules")
+      mkdirSync(modules)
+      symlinkSync(
+        path.join(f.root, "shared"),
+        path.join(modules, "linked-package"),
+        process.platform === "win32" ? "junction" : "dir"
+      )
+    },
+    assert.fail,
+    (dir) => dir
+  )
+  assert.ok(!existsSync(tree))
+  assert.equal(
+    readFileSync(path.join(f.root, "shared/keep.txt"), "utf8"),
+    "keep"
+  )
 })
 
 test("恢复发布拒绝移动指向其他提交的标签", async (t) => {

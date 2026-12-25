@@ -17,11 +17,15 @@ import { join, resolve } from "node:path"
 import { chromium, expect } from "@playwright/test"
 
 if (process.platform !== "win32") throw new Error("Windows + WebView2 required")
-const root = await mkdtemp(resolve("target/update-acceptance-"))
+const target = resolve(process.env.CARGO_TARGET_DIR || "target")
+await mkdir(target, { recursive: true })
+const root = await mkdtemp(join(target, "update-acceptance-"))
 const suffix = root.split("-").at(-1).toLowerCase()
 const product = `ArcRecallUpdateTest-${suffix}`
 const identifier = `io.arcrecall.update-test.${suffix}`
-const evidence = resolve("artifacts/update-acceptance")
+const evidence = resolve(
+  process.env.ARC_RECALL_TEST_EVIDENCE ?? "artifacts/update-acceptance"
+)
 const install = join(root, "[测试分组] 中文 安装目录")
 const data = join(root, "data")
 const key = join(root, "test.key")
@@ -128,14 +132,16 @@ try {
     ])
     if (version === "0.3.0") {
       await installerRun(
-        resolve(`target/debug/bundle/nsis/${product}_0.3.0_x64-setup.exe`),
+        join(target, "debug/bundle/nsis", `${product}_0.3.0_x64-setup.exe`),
         `/S /NS /D=${install}`
       )
       await access(binary)
     }
   }
-  const installer = resolve(
-    `target/debug/bundle/nsis/${product}_0.3.1_x64-setup.exe`
+  const installer = join(
+    target,
+    "debug/bundle/nsis",
+    `${product}_0.3.1_x64-setup.exe`
   )
   await run(process.execPath, [
     cli,

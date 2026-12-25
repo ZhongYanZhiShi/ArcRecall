@@ -290,16 +290,21 @@ export async function verifyNativeRetries({
   const source = join(root, "重新压缩测试.bin")
   const payload = randomBytes(32 * 1024 * 1024)
   await writeFile(source, payload)
-  await invoke("plugin:event|emit_to", {
-    target: { kind: "Webview", label: "main" },
-    event: "tauri://drag-drop",
-    payload: { paths: [source], position: { x: 0, y: 0 } },
-  })
-  await expect(
-    page
-      .getByTestId("compress-source-scroll")
-      .getByText("重新压缩测试.bin", { exact: true })
-  ).toBeVisible()
+  // The webview registers its drop listener asynchronously after navigation.
+  const item = page
+    .getByTestId("compress-source-scroll")
+    .getByText("重新压缩测试.bin", { exact: true })
+  await expect
+    .poll(async () => {
+      if (await item.isVisible()) return true
+      await invoke("plugin:event|emit_to", {
+        target: { kind: "Webview", label: "main" },
+        event: "tauri://drag-drop",
+        payload: { paths: [source], position: { x: 0, y: 0 } },
+      })
+      return item.isVisible()
+    })
+    .toBe(true)
   await page.getByRole("switch", { name: "完成后打开", exact: true }).uncheck()
   await page.getByLabel("归档基础名称", { exact: true }).fill("保留设置重启")
   await page

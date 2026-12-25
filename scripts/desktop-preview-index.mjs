@@ -98,7 +98,7 @@ export async function verifyIndexedPreview({
     await window.__TAURI_INTERNALS__.invoke("archive_preview_close", { id })
     return pending
   }, archive)
-  assert.match(cancelled, /取消/)
+  assert.equal(cancelled, "读取目录已取消。")
 
   await page.evaluate((path) => {
     const data = new DataTransfer()
