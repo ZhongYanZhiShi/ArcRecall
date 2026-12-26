@@ -2106,6 +2106,30 @@ html.byte.light {
   }
 }
 
+/* The search input owns the outer focus outline. The switch keeps its own. */
+.byte-dictionary-search:has(> input:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+
+  & > input:focus-visible {
+    outline: none;
+  }
+}
+
+/* Keep the first result visible above pagination in short windows. */
+@media (max-height: 600px) {
+  .byte
+    [data-workbench="dictionary"]
+    [data-slot="workbench-page-content"]
+    > [data-slot="workbench-page-header"] {
+    gap: 8px;
+    margin-bottom: 0;
+  }
+  .byte [data-workbench="dictionary"] [data-slot="workbench-page-header"] p {
+    display: none;
+  }
+}
+
 /* The prompt editor consumes the drawer body; actions remain outside its scroll area. */
 @media (max-height: 650px) {
   .byte

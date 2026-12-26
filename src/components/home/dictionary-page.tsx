@@ -66,6 +66,7 @@ import {
   SheetTitle,
 } from "@/components/ui/sheet"
 import { Spinner } from "@/components/ui/spinner"
+import { Switch } from "@/components/ui/switch"
 import {
   Table,
   TableBody,
@@ -75,6 +76,11 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
 import {
   DICTIONARY_PAGE_SIZE,
   DictionaryImportError,
@@ -90,6 +96,33 @@ import { isDesktopRuntime } from "@/lib/runtime"
 
 type StatusTone = "neutral" | "busy" | "ok" | "error"
 
+const AUTO_ADD_HINT = "未收录时自动添加"
+
+function useDictionarySwitch(name: "add-if-missing" | "remove-spaces") {
+  const key = `arc-recall:dictionary:${name}`
+  const [checked, setChecked] = React.useState(() => {
+    if (typeof window === "undefined") return false
+    try {
+      return window.localStorage.getItem(key) === "true"
+    } catch {
+      return false
+    }
+  })
+
+  function change(next: boolean) {
+    setChecked(next)
+    try {
+      window.localStorage.setItem(key, String(next))
+    } catch {
+      toast.warning("无法保存开关状态，重启后可能恢复原值。", {
+        id: "dictionary-preference",
+      })
+    }
+  }
+
+  return [checked, change] as const
+}
+
 export function DictionaryPage() {
   const [entries, setEntries] = React.useState<DictionaryCandidateEntry[]>([])
   const [pageIndex, setPageIndex] = React.useState(0)
@@ -98,6 +131,7 @@ export function DictionaryPage() {
   const [totalCount, setTotalCount] = React.useState<number | null>(null)
   const [searchInput, setSearchInput] = React.useState("")
   const [appliedSearch, setAppliedSearch] = React.useState("")
+  const [addIfMissing, setAddIfMissing] = useDictionarySwitch("add-if-missing")
   const [selectedIds, setSelectedIds] = React.useState<Set<number>>(
     () => new Set()
   )
@@ -113,6 +147,13 @@ export function DictionaryPage() {
   const [deleteDialogOpen, setDeleteDialogOpen] = React.useState(false)
   const [singleCandidate, setSingleCandidate] = React.useState("")
   const [pastedCandidates, setPastedCandidates] = React.useState("")
+  const [removeSpaces, setRemoveSpaces] = useDictionarySwitch("remove-spaces")
+  const singleValue = removeSpaces
+    ? withoutSpaces(singleCandidate)
+    : singleCandidate
+  const canAddPasted = removeSpaces
+    ? /[^ \u3000\r\n]/.test(pastedCandidates)
+    : pastedCandidates.length > 0
   const fileInputRef = React.useRef<HTMLInputElement>(null)
   const scrollAreaRef = React.useRef<HTMLDivElement>(null)
   const selectAllRef = React.useRef<HTMLElement>(null)
@@ -280,6 +321,32 @@ export function DictionaryPage() {
   const handleSearch = (searchText = searchInput) => {
     void runBusy("正在查询候选…", async () => {
       const result = await loadEntries(searchText, 0)
+      if (addIfMissing && searchText.trim()) {
+        const options = { id: "dictionary-action", duration: 4_000 }
+        if (result.entries.some((entry) => entry.value === searchText)) {
+          toast.info("该密码已在字典中。", options)
+          return
+        }
+        // The store also deduplicates matches outside the visible page.
+        const summary = await addDictionaryCandidates([searchText])
+        if (summary.invalidCount) {
+          toast.error("密码过长，未自动添加。", options)
+          return
+        }
+        const message = summary.addedCount
+          ? "已自动添加到字典。"
+          : "该密码已在字典中。"
+        if (summary.addedCount) {
+          try {
+            await loadEntries(searchText, 0)
+          } catch {
+            toast.warning(`${message}列表刷新失败，请手动刷新。`, options)
+            return
+          }
+        }
+        toast.success(message, options)
+        return
+      }
       toast.info(
         formatLoadStatus(
           "查询完成",
@@ -403,13 +470,13 @@ export function DictionaryPage() {
   }
 
   const handleAddSingle = () => {
-    if (singleCandidate.length === 0 || isBusy) {
+    if (!singleValue || isBusy) {
       return
     }
     void runBusy(
       "正在添加候选…",
       async () => {
-        const summary = await addDictionaryCandidates([singleCandidate])
+        const summary = await addDictionaryCandidates([singleValue])
         setSingleCandidate("")
         await finishAdding(formatAddStatus("单条新增完成", summary))
       },
@@ -418,13 +485,15 @@ export function DictionaryPage() {
   }
 
   const handleAddPasted = () => {
-    if (pastedCandidates.length === 0 || isBusy) {
+    if (!canAddPasted || isBusy) {
       return
     }
     void runBusy(
       "正在批量添加候选…",
       async () => {
-        const candidates = splitLines(pastedCandidates)
+        const candidates = splitLines(
+          removeSpaces ? withoutSpaces(pastedCandidates) : pastedCandidates
+        )
         const summary = await addDictionaryCandidates(candidates)
         setPastedCandidates("")
         await finishAdding(formatAddStatus("批量新增完成", summary))
@@ -539,6 +608,122 @@ export function DictionaryPage() {
           }
         />
 
+        <div className="min-w-0 shrink-0 pb-2.5 [@media(max-height:600px)]:pb-0">
+          {selectedIds.size > 0 ? (
+            <div
+              role="group"
+              aria-label="所选候选操作"
+              className="flex h-9 w-full items-center justify-between gap-2"
+            >
+              <span
+                role="status"
+                className="shrink-0 text-xs font-medium tabular-nums"
+              >
+                已选 {selectedIds.size} 项
+              </span>
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="outline"
+                  disabled={isBusy}
+                  onClick={() => setDeleteDialogOpen(true)}
+                >
+                  <Trash2 data-icon="inline-start" />
+                  删除所选
+                </Button>
+                <Button
+                  variant="ghost"
+                  disabled={isBusy}
+                  onClick={() => {
+                    setSelectedIds(new Set())
+                    selectAllRef.current?.focus()
+                  }}
+                >
+                  取消选择
+                </Button>
+              </div>
+            </div>
+          ) : (
+            <div
+              role="search"
+              aria-label="查询字典"
+              className="flex min-w-0 items-center gap-2"
+            >
+              <InputGroup className="byte-dictionary-search @container min-w-0 flex-1 border-(--byte-control-border)">
+                <InputGroupAddon className="@max-3xs:hidden">
+                  <Search aria-hidden />
+                </InputGroupAddon>
+                <InputGroupInput
+                  type="search"
+                  aria-label="搜索字典候选"
+                  value={searchInput}
+                  onChange={(event) => setSearchInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === "Enter" &&
+                      !event.nativeEvent.isComposing
+                    ) {
+                      event.preventDefault()
+                      handleSearch()
+                    }
+                  }}
+                  placeholder={addIfMissing ? "输入完整密码" : "按明文搜索候选"}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={isBusy}
+                  className="text-xs"
+                />
+                <Field
+                  orientation="horizontal"
+                  data-align="inline-end"
+                  data-disabled={isBusy || undefined}
+                  className="h-full w-auto shrink-0 gap-0"
+                >
+                  <Separator
+                    orientation="vertical"
+                    aria-hidden
+                    className="h-5 bg-(--byte-control-border) data-vertical:self-center"
+                  />
+                  <Tooltip>
+                    <TooltipTrigger
+                      delay={300}
+                      render={<FieldLabel htmlFor="dict-add-if-missing" />}
+                      className="h-full cursor-pointer gap-2 px-2 text-xs leading-none whitespace-nowrap hover:text-primary has-data-checked:bg-transparent @xs:px-3 @xs:text-[13px]"
+                    >
+                      <span>自动添加</span>
+                      <Switch
+                        id="dict-add-if-missing"
+                        size="sm"
+                        className="after:inset-x-0 data-unchecked:border-(--byte-control-border) data-disabled:opacity-100"
+                        checked={addIfMissing}
+                        onCheckedChange={setAddIfMissing}
+                        disabled={isBusy}
+                        aria-label={AUTO_ADD_HINT}
+                        aria-describedby="dict-auto-add-target"
+                      />
+                    </TooltipTrigger>
+                    <TooltipContent
+                      role="tooltip"
+                      className="full-text-tooltip"
+                    >
+                      {AUTO_ADD_HINT}
+                    </TooltipContent>
+                  </Tooltip>
+                  <span id="dict-auto-add-target" className="sr-only">
+                    点击查询或按回车时，如果没有相同密码，将完整密码添加到字典。
+                  </span>
+                </Field>
+              </InputGroup>
+              <Button
+                variant="outline"
+                disabled={isBusy}
+                onClick={() => handleSearch()}
+              >
+                查询
+              </Button>
+            </div>
+          )}
+        </div>
+
         {importProgress ? (
           <Card size="sm" className="shrink-0 gap-2">
             <CardContent className="flex items-center gap-3">
@@ -580,85 +765,9 @@ export function DictionaryPage() {
           </Card>
         ) : null}
 
-        <Card
-          size="sm"
-          className="shrink-0 gap-0 py-0 shadow-sm ring-border/60"
-        >
-          <CardContent className="flex items-center gap-2 px-0 py-2.5">
-            {selectedIds.size > 0 ? (
-              <div
-                role="group"
-                aria-label="所选候选操作"
-                className="flex h-9 w-full items-center justify-between gap-2"
-              >
-                <span
-                  role="status"
-                  className="shrink-0 text-xs font-medium tabular-nums"
-                >
-                  已选 {selectedIds.size} 项
-                </span>
-                <div className="flex items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={isBusy}
-                    onClick={() => setDeleteDialogOpen(true)}
-                  >
-                    <Trash2 data-icon="inline-start" />
-                    删除所选
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    disabled={isBusy}
-                    onClick={() => {
-                      setSelectedIds(new Set())
-                      selectAllRef.current?.focus()
-                    }}
-                  >
-                    取消选择
-                  </Button>
-                </div>
-              </div>
-            ) : (
-              <>
-                <InputGroup className="h-9 min-w-0 flex-1">
-                  <InputGroupAddon>
-                    <Search aria-hidden />
-                  </InputGroupAddon>
-                  <InputGroupInput
-                    type="search"
-                    aria-label="搜索字典候选"
-                    value={searchInput}
-                    onChange={(event) => setSearchInput(event.target.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") {
-                        event.preventDefault()
-                        handleSearch()
-                      }
-                    }}
-                    placeholder="按明文搜索候选"
-                    disabled={isBusy}
-                    className="text-xs"
-                  />
-                </InputGroup>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-9 shrink-0"
-                  disabled={isBusy}
-                  onClick={() => handleSearch()}
-                >
-                  查询
-                </Button>
-              </>
-            )}
-          </CardContent>
-        </Card>
-
         {appliedSearch ? (
           <div className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
-            <p className="min-w-0 flex-1 break-all">
+            <p className="line-clamp-2 min-w-0 flex-1 break-all">
               当前查询：{appliedSearch} · 匹配 {matchedCount} 条
             </p>
             <Button
@@ -951,6 +1060,29 @@ export function DictionaryPage() {
 
             <Separator />
 
+            <Field
+              orientation="horizontal"
+              className="justify-between gap-3"
+              data-disabled={isBusy || undefined}
+            >
+              <div className="space-y-1">
+                <FieldLabel htmlFor="dict-remove-spaces">去除空格</FieldLabel>
+                <p
+                  id="dict-remove-spaces-hint"
+                  className="text-xs text-muted-foreground"
+                >
+                  单条和多行添加时，移除所有半角、全角空格，包括密码中间的空格。
+                </p>
+              </div>
+              <Switch
+                id="dict-remove-spaces"
+                checked={removeSpaces}
+                onCheckedChange={setRemoveSpaces}
+                disabled={isBusy}
+                aria-describedby="dict-remove-spaces-hint"
+              />
+            </Field>
+
             <Field>
               <FieldLabel
                 htmlFor="dict-single"
@@ -962,10 +1094,15 @@ export function DictionaryPage() {
                 <InputGroupInput
                   id="dict-single"
                   type="text"
+                  autoComplete="off"
+                  spellCheck={false}
                   value={singleCandidate}
                   onChange={(event) => setSingleCandidate(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
+                    if (
+                      event.key === "Enter" &&
+                      !event.nativeEvent.isComposing
+                    ) {
                       event.preventDefault()
                       handleAddSingle()
                     }
@@ -976,7 +1113,7 @@ export function DictionaryPage() {
                 <InputGroupAddon align="inline-end">
                   <InputGroupButton
                     variant="outline"
-                    disabled={isBusy || singleCandidate.length === 0}
+                    disabled={isBusy || !singleValue}
                     onClick={handleAddSingle}
                   >
                     添加
@@ -994,6 +1131,7 @@ export function DictionaryPage() {
               </FieldLabel>
               <Textarea
                 id="dict-paste"
+                spellCheck={false}
                 value={pastedCandidates}
                 onChange={(event) => setPastedCandidates(event.target.value)}
                 disabled={isBusy}
@@ -1034,7 +1172,7 @@ export function DictionaryPage() {
             <div className="flex justify-end">
               <Button
                 size="sm"
-                disabled={isBusy || pastedCandidates.length === 0}
+                disabled={isBusy || !canAddPasted}
                 onClick={handleAddPasted}
                 aria-busy={isBusy && addFeedback.startsWith("正在批量")}
               >
@@ -1075,6 +1213,10 @@ export function DictionaryPage() {
       </AlertDialog>
     </WorkbenchPage>
   )
+}
+
+function withoutSpaces(text: string): string {
+  return text.replace(/[ \u3000]/g, "")
 }
 
 function splitLines(text: string): string[] {

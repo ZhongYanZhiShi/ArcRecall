@@ -115,6 +115,13 @@ ArcRecall uses one local dictionary. Upgrading or restoring an older backup pres
 
 Remove and re-add any queued item that previously used a specific group. Saved checkpoints keep their original snapshots.
 
+### Search and add passwords
+
+Both switches are off on first use. The app remembers each setting separately on this device and restores it after a restart. These preferences store only the switch states.
+
+- **Auto-add** sits inside the right end of the search field. Hover over the label or switch, or press Tab to focus the switch, to see **Auto-add if no exact match**. When enabled, clicking Search or pressing Enter saves the full input if there is no exact match. Partial matches still allow a new entry. Blank queries and refreshing the list do not add entries.
+- **Remove spaces** in the Add passwords drawer strips ordinary and full-width spaces anywhere in each manually submitted line. Line breaks still separate entries. Searches and file imports preserve spaces.
+
 ### Read progress
 
 During dictionary recovery, 7-Zip shows the current candidate index and checked count; John shows its reported percentage and candidate range; Hashcat shows computation progress, speed, and estimated remaining time. Candidate previews are hidden by default and can be revealed with the eye button. They stay in live task state and are excluded from events, logs, and exported reports. Parallel engine progress does not identify a single candidate.
