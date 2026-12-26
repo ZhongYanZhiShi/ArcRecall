@@ -131,6 +131,8 @@ Resuming validates the entire volume set, frozen dictionary snapshot, executable
 
 Cancellation, exit and failures retain available materials; success or dictionary exhaustion removes them.
 
+To clear saved progress and dictionary snapshots for idle tasks, choose **Clear checkpoints** under **Continue password recovery** and confirm the count. This cannot be undone. Running tasks, source archives, extracted files and the dictionary are preserved.
+
 Local `recovery-checkpoints` storage contains candidate passwords and possibly engine results, is excluded from unified backups/reports, and can be explicitly deleted without deleting the source archive.
 
 ## Processing presets and queues

@@ -274,6 +274,51 @@ test("归档预览只读取目录并支持按路径筛选", async ({ page }) => 
   await page.screenshot({ path: test.info().outputPath("archive-preview.png") })
 })
 
+test("清空断点先确认，保留运行项，列表为空时禁用清空", async ({ page }) => {
+  await setup(page)
+  await page.evaluate(() => {
+    const original = window.__TAURI_INTERNALS__.invoke
+    window.checkpoints = ["暂存归档", "运行中归档"].map((name, index) => ({
+      id: name,
+      archivePath: `C:/测试目录/${name}.zip`,
+      candidateCount: 12,
+      busy: index === 1,
+    }))
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === "recovery_checkpoints")
+        return structuredClone(window.checkpoints)
+      if (command === "recovery_checkpoint_delete") {
+        window.checkpoints = window.checkpoints.filter(
+          (entry) => entry.id !== args.id
+        )
+        return
+      }
+      return original(command, args)
+    }
+  })
+  await page.getByRole("button", { name: "继续密码恢复" }).click()
+  const sheet = page.getByRole("dialog", { name: "可继续的密码恢复" })
+  const clear = sheet.getByRole("button", { name: "清空断点" })
+  const confirm = page.getByRole("alertdialog")
+  await clear.click()
+  await expect(confirm).toContainText("清空 1 个断点")
+  await expect(confirm).toContainText("保留 1 个正在运行的任务")
+  await confirm.getByRole("button", { name: "取消" }).click()
+  await expect(sheet.getByRole("region")).toHaveCount(2)
+  await clear.click()
+  await confirm.getByRole("button", { name: "确认清空" }).click()
+  await expect(sheet.getByRole("status")).toHaveText("已清空 1 个断点。")
+  await expect(sheet.getByRole("region")).toHaveCount(1)
+  await expect(sheet.getByRole("region")).toHaveAccessibleName("运行中归档.zip")
+  await expect(clear).toBeDisabled()
+  await page.evaluate(() => {
+    window.checkpoints = []
+  })
+  await sheet.getByRole("button", { name: "刷新断点" }).click()
+  await expect(sheet).toContainText("没有可继续的密码恢复任务")
+  await expect(clear).toBeDisabled()
+})
+
 test("已有候选可加入字典分组并按分组查看", async ({ page }) => {
   await setup(page)
   await page.getByRole("button", { name: "字典", exact: true }).click()

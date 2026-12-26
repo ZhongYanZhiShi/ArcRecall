@@ -69,6 +69,51 @@ test("断点继续防止重复启动，失败保留列表且删除需明确确�
   harness.hide()
 })
 
+test("清空断点跳过运行项，部分删除或刷新失败时保留剩余记录", async () => {
+  const checkpoints = ["占用", "运行中", "损坏", "已暂停"].map((name) => ({
+    id: name,
+    archivePath: `C:/测试目录/${name}.zip`,
+    candidateCount: 0,
+    busy: name === "运行中",
+    error: name === "损坏" ? "断点记录损坏" : null,
+  }))
+  const calls = []
+  let reads = 0
+  const harness = sourceHarness({
+    "@/lib/recovery": {
+      listRecoveryCheckpoints: async () => {
+        if (reads++) throw new Error("读取失败")
+        return checkpoints
+      },
+      deleteRecoveryCheckpoint: async (id) => {
+        calls.push(id)
+        if (id === "占用") throw new Error("断点正在使用")
+      },
+    },
+  })
+  const { RecoveryCheckpoints } = harness.load(
+    "src/components/home/recovery-checkpoints.tsx"
+  )
+  const render = () => harness.render(RecoveryCheckpoints, { disabled: false })
+  button(render(), "继续密码恢复").props.onClick()
+  await settle()
+  button(render(), "清空断点").props.onClick()
+  assert.deepEqual(calls, [])
+  const confirm = find(render(), (node) => node.type === "AlertDialogAction")
+  confirm.props.onClick()
+  confirm.props.onClick()
+  assert.equal(button(render(), "清空断点").props.disabled, true)
+  await settle()
+  assert.deepEqual(calls, ["占用", "损坏", "已暂停"])
+  const tree = JSON.stringify(render())
+  assert.match(tree, /已清空 2 个断点。1 个断点未能删除/)
+  assert.match(tree, /列表刷新失败/)
+  assert.match(tree, /占用.zip/)
+  assert.match(tree, /运行中.zip/)
+  assert.doesNotMatch(tree, /损坏.zip|已暂停.zip/)
+  harness.hide()
+})
+
 test("分卷摘要说明所选卷和实际首卷，单卷保持简洁", () => {
   const { archiveSummary } = sourceHarness({}).load(
     "src/components/home/recovery-view-utils.ts"
