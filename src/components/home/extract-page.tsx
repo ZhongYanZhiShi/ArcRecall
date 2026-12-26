@@ -35,8 +35,6 @@ import {
   recoveryQueue,
   recoveryQueueJournal,
 } from "@/lib/recovery-queue-session"
-import { listGroup } from "@/lib/workflows"
-import { DictionaryGroupSelect } from "./dictionary-group-select"
 import { ProcessingPresets } from "./processing-presets"
 import { FolderScanImport } from "./folder-scan-import"
 import type { ProcessingOptions } from "@/lib/planning"
@@ -79,9 +77,6 @@ export function ExtractPage({
   const [outputMode, setOutputMode] = React.useState<OutputMode>("sibling")
   const [outputDir, setOutputDir] = React.useState<string | null>(null)
   const [openWhenDone, setOpenWhenDone] = React.useState(true)
-  const [dictionaryGroup, setDictionaryGroup] = React.useState<string | null>(
-    null
-  )
   const [recursive, setRecursive] = React.useState(true)
   const [maxDepth, setMaxDepth] = React.useState(5)
   const [computeMode, setComputeMode] =
@@ -118,16 +113,10 @@ export function ExtractPage({
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const refreshDictionaryCount = React.useCallback(() => {
-    void (
-      dictionaryGroup
-        ? listGroup(dictionaryGroup, { searchText: "", skip: 0, take: 1 }).then(
-            (result) => result.matchedCount
-          )
-        : countDictionary()
-    )
+    void countDictionary()
       .then(setDictionaryCount)
       .catch(() => setDictionaryCount(isDesktopRuntime() ? null : 0))
-  }, [dictionaryGroup])
+  }, [])
   const {
     task: activeTask,
     setTask,
@@ -504,7 +493,6 @@ export function ExtractPage({
             knownPassword: knownPassword || null,
             recursive,
             computeMode,
-            dictionaryGroup,
           })
           if (itemId === undefined)
             throw new Error("无法加入任务队列，请重新选择归档。")
@@ -523,7 +511,6 @@ export function ExtractPage({
           avoidOutputCollision: retry || outputMode === "sibling",
           recursive,
           computeMode,
-          dictionaryGroup,
         })
         autoOpenTasks.current.add(started.taskId)
         setSelectedQueueItemId(null)
@@ -540,7 +527,6 @@ export function ExtractPage({
     },
     [
       computeMode,
-      dictionaryGroup,
       knownPassword,
       openWhenDone,
       isInputLocked,
@@ -746,7 +732,6 @@ export function ExtractPage({
       outputDirectory: outputMode === "custom" ? outputDir : null,
       recursive,
       computeMode,
-      dictionaryGroup,
       knownPassword: knownPassword || null,
       openWhenDone,
     })
@@ -773,7 +758,6 @@ export function ExtractPage({
     outputDirectory: outputMode === "custom" ? (outputDir ?? "") : null,
     recursive,
     computeMode,
-    dictionaryGroup,
     openWhenDone,
   }
   const planningDisabled =
@@ -806,7 +790,6 @@ export function ExtractPage({
               setOutputDir(preset.outputDirectory)
               setRecursive(preset.recursive)
               setComputeMode(preset.computeMode)
-              setDictionaryGroup(preset.dictionaryGroup)
               setOpenWhenDone(preset.openWhenDone)
             }}
           />
@@ -870,13 +853,6 @@ export function ExtractPage({
       handlePickBatch={handlePickBatch}
       handleRepairCopy={handleRepairCopy}
       repairedCopyPath={repairedCopyPath}
-      dictionarySettings={
-        <DictionaryGroupSelect
-          value={dictionaryGroup}
-          onChange={setDictionaryGroup}
-          disabled={busy || running || queue.running}
-        />
-      }
       queueMemorySettings={
         <QueueMemoryPanel disabled={busy || running || queue.running} />
       }
@@ -939,7 +915,6 @@ export function ExtractPage({
                   {
                     recursive: task.recursiveEnabled,
                     computeMode: task.computeMode,
-                    dictionaryGroup: task.dictionaryGroup,
                     knownPassword:
                       task.recoveredPassword ?? (knownPassword || null),
                   }

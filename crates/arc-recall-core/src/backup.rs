@@ -373,7 +373,6 @@ mod tests {
             )
             .unwrap();
         dictionary.add_candidates(["candidate"]).unwrap();
-        dictionary.assign_group("测试分组", &[1]).unwrap();
         ProcessingPresetStore::open(&paths.root.join("processing-presets.db"))
             .unwrap()
             .save(
@@ -382,7 +381,7 @@ mod tests {
                     output_directory: None,
                     recursive: true,
                     compute_mode: RecoveryComputeMode::CpuOnly,
-                    dictionary_group: Some("测试分组".into()),
+                    legacy_scope: Default::default(),
                     open_when_done: false,
                 },
                 false,
@@ -484,6 +483,76 @@ mod tests {
     }
 
     #[test]
+    fn old_dictionary_metadata_is_readable_but_excluded_from_new_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let (paths, dictionary, settings) = setup(temp.path());
+        seed(&paths, &dictionary, &settings);
+        let source = Connection::open(&paths.database).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE dictionary_groups(name TEXT PRIMARY KEY);
+             CREATE TABLE dictionary_group_members(group_name TEXT, candidate_id INTEGER);
+             INSERT INTO dictionary_groups VALUES ('retired-name');
+             INSERT INTO dictionary_group_members VALUES ('retired-name',1);",
+            )
+            .unwrap();
+        let presets = Connection::open(paths.root.join("processing-presets.db")).unwrap();
+        presets.execute_batch(
+            "PRAGMA user_version=0;
+             UPDATE processing_presets SET payload=json_set(payload,'$.dictionaryGroup','retired-name');"
+        ).unwrap();
+        let records = Connection::open(paths.root.join("task-records.db")).unwrap();
+        records
+            .execute_batch(
+                "PRAGMA user_version=0;
+             UPDATE task_records SET record=json_set(record,'$.dictionaryGroup','retired-name');",
+            )
+            .unwrap();
+
+        let backup = paths.exports.join("new.arcrecall");
+        create(&paths, &dictionary, &settings, &backup).unwrap();
+        for (db, query) in [
+            (&presets, "SELECT payload FROM processing_presets"),
+            (&records, "SELECT record FROM task_records"),
+        ] {
+            let json: String = db.query_row(query, [], |r| r.get(0)).unwrap();
+            assert!(!json.contains("dictionaryGroup"));
+            assert!(!json.contains("retired-name"));
+        }
+        let original: i64 = source
+            .query_row("SELECT count(*) FROM dictionary_group_members", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(original, 1);
+        let copy = Connection::open(&backup).unwrap();
+        let tables: i64 = copy.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('dictionary_groups','dictionary_group_members')",
+            [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(tables, 0);
+        let json: String = copy
+            .query_row("SELECT payload FROM arcrecall_backup", [], |row| row.get(0))
+            .unwrap();
+        assert!(!json.contains("dictionaryGroup"));
+        assert!(!json.contains("retired-name"));
+
+        // Simulate an old unified backup with both forms of the retired key.
+        copy.execute("UPDATE arcrecall_backup SET payload=json_set(payload, '$.presets[0].dictionaryGroup','retired-name','$.records[0].dictionaryGroup',NULL)", []).unwrap();
+        drop(copy);
+        let (info, contents) = prepare(&backup, &temp.path().join("snapshot.db")).unwrap();
+        let contents = contents.unwrap();
+        assert_eq!(info.candidate_count, 1);
+        assert_eq!(contents.presets[0].name, "资料检查");
+        assert_eq!(contents.records[0].task_id, "check-1");
+        assert!(
+            !serde_json::to_string(&contents)
+                .unwrap()
+                .contains("dictionaryGroup")
+        );
+    }
+
+    #[test]
     fn unified_backup_round_trip_restores_all_components_and_keeps_local_configuration() {
         let temp = tempfile::tempdir().unwrap();
         let (source, dictionary, settings) = setup(&temp.path().join("source"));
@@ -517,7 +586,11 @@ mod tests {
             &safety,
         )
         .unwrap();
-        assert_eq!(destination.groups().unwrap(), ["测试分组"]);
+        assert_eq!(destination.count().unwrap(), 1);
+        assert_eq!(
+            destination.get_value(1).unwrap().as_deref(),
+            Some("candidate")
+        );
         assert_eq!(
             ProcessingPresetStore::open(&target.root.join("processing-presets.db"))
                 .unwrap()

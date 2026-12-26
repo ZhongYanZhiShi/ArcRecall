@@ -53,8 +53,6 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group"
-import { DictionaryGroups } from "./dictionary-groups"
-import { listGroup } from "@/lib/workflows"
 import { DictionaryTableBody } from "@/components/home/dictionary-table-body"
 import { TablePagination } from "@/components/ui/table-pagination"
 import { ScrollArea } from "@/components/ui/scroll-area"
@@ -93,7 +91,6 @@ import { isDesktopRuntime } from "@/lib/runtime"
 type StatusTone = "neutral" | "busy" | "ok" | "error"
 
 export function DictionaryPage() {
-  const [group, setGroup] = React.useState<string | null>(null)
   const [entries, setEntries] = React.useState<DictionaryCandidateEntry[]>([])
   const [pageIndex, setPageIndex] = React.useState(0)
   const [pageSize, setPageSize] = React.useState(DICTIONARY_PAGE_SIZE)
@@ -134,16 +131,12 @@ export function DictionaryPage() {
     async (
       searchText: string,
       requestedPageIndex = 0,
-      requestedPageSize = pageSize,
-      requestedGroup = group
+      requestedPageSize = pageSize
     ) => {
       setLoadState("loading")
       try {
         const fetchPage = (nextPageIndex: number) =>
-          (requestedGroup
-            ? (query: Parameters<typeof listDictionary>[0]) =>
-                listGroup(requestedGroup, query ?? {})
-            : listDictionary)({
+          listDictionary({
             searchText,
             skip: nextPageIndex * requestedPageSize,
             take: requestedPageSize,
@@ -190,7 +183,7 @@ export function DictionaryPage() {
         throw error
       }
     },
-    [pageSize, group]
+    [pageSize]
   )
 
   const runBusy = React.useCallback(
@@ -360,7 +353,6 @@ export function DictionaryPage() {
       let tone: StatusTone
       try {
         const summary = await importDictionaryFile(file, {
-          group,
           signal: controller.signal,
           onProgress: (progress) => {
             const now = Date.now()
@@ -417,7 +409,7 @@ export function DictionaryPage() {
     void runBusy(
       "正在添加候选…",
       async () => {
-        const summary = await addDictionaryCandidates([singleCandidate], group)
+        const summary = await addDictionaryCandidates([singleCandidate])
         setSingleCandidate("")
         await finishAdding(formatAddStatus("单条新增完成", summary))
       },
@@ -433,7 +425,7 @@ export function DictionaryPage() {
       "正在批量添加候选…",
       async () => {
         const candidates = splitLines(pastedCandidates)
-        const summary = await addDictionaryCandidates(candidates, group)
+        const summary = await addDictionaryCandidates(candidates)
         setPastedCandidates("")
         await finishAdding(formatAddStatus("批量新增完成", summary))
       },
@@ -547,18 +539,6 @@ export function DictionaryPage() {
           }
         />
 
-        <DictionaryGroups
-          value={group}
-          ids={[...selectedIds]}
-          disabled={isBusy}
-          onChange={(next) => {
-            setGroup(next)
-            setSelectedIds(new Set())
-            void runBusy("正在读取分组…", async () => {
-              await loadEntries(appliedSearch, 0, pageSize, next)
-            })
-          }}
-        />
         {importProgress ? (
           <Card size="sm" className="shrink-0 gap-2">
             <CardContent className="flex items-center gap-3">
@@ -945,7 +925,6 @@ export function DictionaryPage() {
             <SheetTitle>添加密码</SheetTitle>
             <SheetDescription>
               每行一个密码，重复项不重复保存。
-              {group ? `本次添加到「${group}」分组。` : "本次添加到全部字典。"}
             </SheetDescription>
           </SheetHeader>
 
@@ -1079,8 +1058,7 @@ export function DictionaryPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>删除候选</AlertDialogTitle>
             <AlertDialogDescription>
-              确认从全部字典和所有分组删除选中的 {selectedIds.size}{" "}
-              个候选？此操作不可撤销。
+              确认从字典删除选中的 {selectedIds.size} 个候选？此操作不可撤销。
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

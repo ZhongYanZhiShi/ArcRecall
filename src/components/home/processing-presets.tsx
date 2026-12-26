@@ -124,7 +124,6 @@ export function ProcessingPresets({
             )}
             {chosen && (
               <p className="text-sm break-all">
-                {chosen.dictionaryGroup ?? "全部字典"} ·{" "}
                 {chosen.recursive ? "递归解压" : "仅当前归档"} ·{" "}
                 {chosen.computeMode === "cpuOnly" ? "仅 CPU" : "GPU 优先"}
                 <br />
@@ -172,7 +171,6 @@ export function ProcessingPresets({
             <div className="space-y-3 border-t pt-4">
               <p className="text-sm font-medium">保存当前解压选项</p>
               <p className="text-xs break-all text-muted-foreground">
-                {value.dictionaryGroup ?? "全部字典"} ·{" "}
                 {value.recursive ? "递归解压" : "仅当前归档"} ·{" "}
                 {value.computeMode === "cpuOnly" ? "仅 CPU" : "GPU 优先"} ·{" "}
                 {value.openWhenDone ? "完成后打开" : "完成后不打开"}

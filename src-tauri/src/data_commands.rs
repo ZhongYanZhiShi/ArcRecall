@@ -333,7 +333,6 @@ pub(crate) fn dictionary_import_finish(state: State<'_, AppState>, id: String) {
 pub(crate) async fn dictionary_add(
     state: State<'_, AppState>,
     candidates: Vec<String>,
-    group: Option<String>,
     import_id: Option<String>,
 ) -> Result<DictionaryCandidateAddSummary, String> {
     let lease = match import_id {
@@ -346,7 +345,7 @@ pub(crate) async fn dictionary_add(
             return Err("字典导入已取消。".into());
         }
         store
-            .add_candidates_to_group(candidates, group.as_deref())
+            .add_candidates(candidates)
             .map_err(|error| error.to_string())
     })
     .await;

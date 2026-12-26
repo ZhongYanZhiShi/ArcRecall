@@ -16,7 +16,7 @@ const deferred = () => {
 
 test("扫描导入跳过已在队列中的任意分卷且不重置现有任务", () => {
   const queue = createRecoveryQueue(api())
-  queue.enqueue(["C:/归档/分卷.7z.002"], { dictionaryGroup: "原分组" })
+  queue.enqueue(["C:/归档/分卷.7z.002"], { recursive: false })
   const before = queue.getSnapshot().items[0]
   const additions = newScannedArchivePaths(
     [before.path],
@@ -30,9 +30,9 @@ test("扫描导入跳过已在队列中的任意分卷且不重置现有任务",
     ]
   )
   assert.deepEqual(additions, ["C:/归档/独立.zip"])
-  queue.enqueue(additions, { dictionaryGroup: "新分组" })
+  queue.enqueue(additions, { recursive: true })
   assert.equal(queue.getSnapshot().items[0], before)
-  assert.equal(queue.getSnapshot().items[1].options.dictionaryGroup, "新分组")
+  assert.equal(queue.getSnapshot().items[1].options.recursive, true)
 })
 const analysis = (path) => ({
   archivePath: path,
@@ -60,7 +60,7 @@ const api = (overrides = {}) => ({
   ...overrides,
 })
 
-test("任务指定的字典分组在批量执行时优先于批次默认值", async () => {
+test("已移除的旧版选项不会随任务或批次请求提交", async () => {
   const requests = []
   const queue = createRecoveryQueue(
     api({
@@ -72,9 +72,10 @@ test("任务指定的字典分组在批量执行时优先于批次默认值", as
   )
   queue.enqueue(["C:/资料归档.zip"], { dictionaryGroup: "资料分组" })
   queue.enqueue(["C:/普通归档.zip"])
-  await queue.start({ dictionaryGroup: null })
-  assert.equal(requests[0].dictionaryGroup, "资料分组")
-  assert.equal(requests[1].dictionaryGroup, null)
+  await queue.start({ dictionaryGroup: "旧版选项" })
+  assert.equal(requests.length, 2)
+  for (const request of requests)
+    assert.equal(Object.hasOwn(request, "dictionaryGroup"), false)
 })
 
 test("批次按顺序执行、失败继续、独立输出且只重排失败项", async () => {

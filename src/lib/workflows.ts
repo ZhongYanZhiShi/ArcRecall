@@ -1,8 +1,4 @@
 import { invoke } from "@tauri-apps/api/core"
-import {
-  type DictionaryCandidateQuery,
-  type DictionaryListResult,
-} from "./dictionary"
 import { isDesktopRuntime } from "./runtime"
 
 export type TaskOperation =
@@ -35,7 +31,6 @@ export type TaskRecord = {
   failureKind: string | null
   recursive: boolean
   computeMode: "cpuOnly" | "gpuPreferred"
-  dictionaryGroup: string | null
   pendingArchivePaths: string[]
   skippedScanDirectories: string[]
 }
@@ -53,21 +48,6 @@ export type ArchivePreview = {
   totalEntries: number
   totalBytes: number
   truncated: boolean
-}
-export function listGroups(): Promise<string[]> {
-  return isDesktopRuntime() ? invoke("dictionary_groups") : Promise.resolve([])
-}
-export function assignGroup(name: string, ids: number[]): Promise<void> {
-  return invoke("dictionary_group_assign", { name, ids })
-}
-export function deleteGroup(name: string): Promise<void> {
-  return invoke("dictionary_group_delete", { name })
-}
-export function listGroup(
-  name: string,
-  query: DictionaryCandidateQuery
-): Promise<DictionaryListResult> {
-  return invoke("dictionary_group_list", { name, query })
 }
 export type TaskRecordQuery = {
   text?: string
@@ -133,10 +113,6 @@ export function selectArchivePreviewMatches(
 }
 export function closeArchivePreview(id: string): Promise<void> {
   return invoke("archive_preview_close", { id })
-}
-
-export function removeGroupMembers(name: string, ids: number[]): Promise<void> {
-  return invoke("dictionary_group_assign", { name, ids, remove: true })
 }
 
 export type ArchiveActionResult = {

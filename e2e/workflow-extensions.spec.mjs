@@ -159,15 +159,8 @@ async function setup(page) {
           window.finishBatchCheck?.()
           return null
         }
-        if (command === "dictionary_groups") return ["资料分组"]
         if (command === "dictionary_list")
           return { entries, totalCount: 2, matchedCount: 2 }
-        if (command === "dictionary_group_list")
-          return {
-            entries: entries.slice(0, 1),
-            totalCount: 2,
-            matchedCount: 1,
-          }
         if (command === "dictionary_count") return 2
         if (command === "history_list")
           return {
@@ -319,29 +312,28 @@ test("清空断点先确认，保留运行项，列表为空时禁用清空", as
   await expect(clear).toBeDisabled()
 })
 
-test("已有候选可加入字典分组并按分组查看", async ({ page }) => {
+test("字典只使用本机列表，查询不再调用分组接口", async ({ page }) => {
   await setup(page)
   await page.getByRole("button", { name: "字典", exact: true }).click()
-  await page.getByRole("checkbox", { name: "选择候选 #1", exact: true }).click()
-  await page.getByRole("button", { name: /管理分组/ }).click()
-  const dialog = page.getByRole("dialog", { name: "字典分组", exact: true })
-  await dialog.getByRole("textbox", { name: "新分组名称" }).fill("资料分组")
-  await dialog.getByRole("button", { name: "创建分组并加入所选候选" }).click()
-  await expect(dialog).not.toBeVisible()
-  await expect(
-    page.getByRole("checkbox", { name: "选择候选 #2", exact: true })
-  ).toHaveCount(0)
-  expect(
-    await page.evaluate(
-      () =>
-        window.workflowCalls.find(
-          (call) => call.command === "dictionary_group_assign"
-        ).args
+  const rows = page.locator("[data-dictionary-index]")
+  await expect(rows).toHaveCount(2)
+  const input = page.getByRole("searchbox", { name: "搜索字典候选" })
+  await input.fill("candidate")
+  await input.press("Enter")
+  await expect(page.getByText("当前查询：candidate · 匹配 2 条")).toBeVisible()
+  await expect(rows).toHaveCount(2)
+  const calls = await page.evaluate(() =>
+    window.workflowCalls.filter(({ command }) =>
+      command.startsWith("dictionary_")
     )
-  ).toEqual({ name: "资料分组", ids: [1] })
-  await page.screenshot({
-    path: test.info().outputPath("dictionary-groups.png"),
-  })
+  )
+  expect(
+    calls.some(({ command }) => command.startsWith("dictionary_group"))
+  ).toBe(false)
+  expect(
+    calls.filter(({ command }) => command === "dictionary_list").at(-1).args
+      .query.searchText
+  ).toBe("candidate")
 })
 
 test("失败记录允许补充密码并加入队列而不直接执行", async ({ page }) => {
@@ -351,6 +343,10 @@ test("失败记录允许补充密码并加入队列而不直接执行", async ({
   const dialog = page.getByRole("dialog", { name: "任务记录与重试" })
   await expect(dialog.getByText("引擎未就绪")).toBeVisible()
   await dialog.getByRole("button", { name: "准备重试" }).click()
+  await expect(dialog.getByRole("combobox", { name: "字典分组" })).toHaveCount(
+    0
+  )
+  await expect(dialog).not.toContainText("资料分组")
   await dialog
     .getByRole("textbox", { name: "重试已知密码" })
     .fill("temporary-secret")
@@ -429,6 +425,7 @@ test("应用预设后扫描结果经确认加入队列且不自动开始", async
   const presets = page.getByRole("dialog", { name: "处理预设", exact: true })
   await presets.getByRole("combobox", { name: "已保存预设" }).click()
   await page.getByRole("option", { name: "资料处理", exact: true }).click()
+  await expect(presets).not.toContainText("资料分组")
   await presets.getByRole("button", { name: "应用预设", exact: true }).click()
   await expect(presets).not.toBeVisible()
   await page.getByRole("button", { name: "处理预设", exact: true }).click()
@@ -445,7 +442,7 @@ test("应用预设后扫描结果经确认加入队列且不自动开始", async
         .args.preset
   )
   expect(saved.recursive).toBe(false)
-  expect(saved.dictionaryGroup).toBe("资料分组")
+  expect(saved).not.toHaveProperty("dictionaryGroup")
   expect(saved).not.toHaveProperty("knownPassword")
   await expect(
     presets.getByRole("button", { name: "保存当前选项", exact: true })

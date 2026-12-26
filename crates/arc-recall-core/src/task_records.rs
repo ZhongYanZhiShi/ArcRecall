@@ -58,7 +58,10 @@ pub struct TaskRecord {
     pub failure_kind: Option<String>,
     pub recursive: bool,
     pub compute_mode: String,
-    pub dictionary_group: Option<String>,
+    // Older snapshots stored this key even when no scope was selected.
+    #[doc(hidden)]
+    #[serde(default, rename = "dictionaryGroup", skip_serializing)]
+    pub legacy_scope: serde::de::IgnoredAny,
     pub pending_archive_paths: Vec<String>,
     pub skipped_scan_directories: Vec<String>,
 }
@@ -112,6 +115,11 @@ impl TaskRecordStore {
             .map_err(|e| e.to_string())?;
         conn.execute_batch("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS task_records (id TEXT PRIMARY KEY, started INTEGER NOT NULL, state TEXT NOT NULL, record TEXT NOT NULL, owner_session TEXT);").map_err(|e| e.to_string())?;
         conn.execute_batch("CREATE INDEX IF NOT EXISTS task_records_started_id ON task_records(started DESC, id DESC);").map_err(|e| e.to_string())?;
+        crate::dictionary::legacy::migrate_options(
+            &conn,
+            "UPDATE task_records SET record=json_remove(record,'$.dictionaryGroup')
+             WHERE json_valid(record) AND json_type(record,'$.dictionaryGroup') IS NOT NULL",
+        )?;
         Ok(Self(conn))
     }
 
@@ -453,7 +461,6 @@ mod tests {
             failure_kind: None,
             recursive: true,
             compute_mode: "cpuOnly".into(),
-            dictionary_group: Some("测试分组".into()),
             pending_archive_paths: vec![],
             skipped_scan_directories: vec![],
             ..TaskRecord::default()
@@ -479,7 +486,12 @@ mod tests {
             found.compression_verification,
             Some(CompressionVerification::Interrupted)
         );
-        assert_eq!(rows[0].dictionary_group, record.dictionary_group);
+        assert!(
+            serde_json::to_value(&rows[0])
+                .unwrap()
+                .get("dictionaryGroup")
+                .is_none()
+        );
         assert!(store.list(100, false).unwrap().is_empty());
         store.delete("task-1").unwrap();
         assert!(store.list(0, false).unwrap().is_empty());

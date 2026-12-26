@@ -55,7 +55,6 @@ export async function verifyPlanning({
     outputDirectory: root,
     recursive: false,
     computeMode: "cpuOnly",
-    dictionaryGroup: null,
     openWhenDone: false,
   }
   await invoke("processing_preset_save", { preset, overwrite: false })
@@ -80,12 +79,6 @@ export async function verifyPlanning({
     (await invoke("processing_preset_apply", { name: preset.name })).recursive,
     true
   )
-  await invoke("processing_preset_save", {
-    preset: { ...preset, name: "失效分组", dictionaryGroup: "已删除分组" },
-    overwrite: false,
-  })
-  await assert.rejects(invoke("processing_preset_apply", { name: "失效分组" }))
-  await invoke("processing_preset_delete", { name: "失效分组" })
   await invoke("processing_preset_save", {
     preset: {
       ...preset,

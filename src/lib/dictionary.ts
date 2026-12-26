@@ -41,7 +41,6 @@ export async function countDictionary(): Promise<number> {
 
 export async function addDictionaryCandidates(
   candidates: string[],
-  group?: string | null,
   importId?: string
 ): Promise<DictionaryCandidateAddSummary> {
   if (candidates.length === 0) {
@@ -62,7 +61,6 @@ export async function addDictionaryCandidates(
         "dictionary_add",
         {
           candidates: batch,
-          group: group ?? null,
           importId: session,
         }
       )
@@ -123,7 +121,7 @@ export async function importDictionaryFile(
     const flush = async () => {
       options.signal?.throwIfAborted()
       if (batch.length === 0) return
-      const part = await addDictionaryCandidates(batch, options.group, importId)
+      const part = await addDictionaryCandidates(batch, importId)
       summary = mergeSummary(summary, part)
       batch = []
       batchBytes = 0

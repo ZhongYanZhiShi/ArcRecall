@@ -8,7 +8,7 @@ test("根归档重试沿用原输出，重试剩余项与新输出不复用根�
     computeMode: "cpuOnly",
     outputDirectory: "C:/原输出",
   }
-  const options = { password: "", output: null, group: "测试分组" }
+  const options = { password: "", output: null }
   assert.equal(
     buildRecordRetryPlan(record, ["C:/归档.zip"], true, options).options
       .exactOutputDirectory,
@@ -28,7 +28,7 @@ test("根归档重试沿用原输出，重试剩余项与新输出不复用根�
 
 test("重试计划区分批检查、选择解压和完整性检查，不借用记录中的旧密码", () => {
   const record = { archivePath: "C:/归档.zip", selectedPaths: ["资料.txt"] }
-  const options = { password: "新密码", output: null, group: null }
+  const options = { password: "新密码", output: null }
   const batch = buildRecordRetryPlan(
     { ...record, operation: "batchIntegrityCheck" },
     ["C:/剩余.zip"],

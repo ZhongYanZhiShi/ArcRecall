@@ -346,7 +346,6 @@ export function createRecoveryQueue(api: QueueApi) {
               outputDirectory: options.outputDirectory,
               recursive: options.recursive,
               computeMode: options.computeMode,
-              dictionaryGroup: options.dictionaryGroup,
               openWhenDone: options.openWhenDone,
             },
           }
@@ -469,7 +468,6 @@ export function createRecoveryQueue(api: QueueApi) {
               knownPassword: itemOptions.knownPassword,
               recursive: itemOptions.recursive,
               computeMode: itemOptions.computeMode,
-              dictionaryGroup: itemOptions.dictionaryGroup,
               avoidOutputCollision: true,
             })
             activeTaskId = task.taskId

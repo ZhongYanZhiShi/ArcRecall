@@ -108,7 +108,6 @@ export function QueuePresetApply({
             )}
             {chosen && (
               <p className="text-sm break-all">
-                {chosen.dictionaryGroup ?? "全部字典"} ·{" "}
                 {chosen.recursive ? "递归解压" : "仅当前归档"} ·{" "}
                 {chosen.computeMode === "cpuOnly" ? "仅 CPU" : "GPU 优先"}
                 <br />
@@ -124,7 +123,6 @@ export function QueuePresetApply({
                     outputDirectory: preset.outputDirectory,
                     recursive: preset.recursive,
                     computeMode: preset.computeMode,
-                    dictionaryGroup: preset.dictionaryGroup,
                     openWhenDone: preset.openWhenDone,
                   })
                   setOpen(false)

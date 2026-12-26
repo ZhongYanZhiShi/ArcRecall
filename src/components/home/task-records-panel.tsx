@@ -33,7 +33,6 @@ import {
 } from "@/lib/recovery-queue-session"
 import { openOutputDirectory, pickOutputDirectory } from "@/lib/recovery"
 import { buildRecordDateRange } from "@/lib/task-record-search"
-import { DictionaryGroupSelect } from "./dictionary-group-select"
 
 const operations: Record<TaskOperation, string> = {
   recovery: "解压恢复",
@@ -54,8 +53,7 @@ const labels: Record<string, string> = {
   interrupted: "意外中断",
 }
 const failures: Record<string, string> = {
-  Preparation:
-    "启动检查未通过，请检查源文件、分卷、输出位置、字典分组和引擎配置。",
+  Preparation: "启动检查未通过，请检查源文件、分卷、输出位置和引擎配置。",
   InvalidArchive: "归档无效或分卷不完整",
   UnsupportedFormat: "格式不支持",
   MissingTool: "引擎未就绪",
@@ -94,7 +92,6 @@ export function TaskRecordsPanel({
   const [selected, setSelected] = React.useState<TaskRecord | null>(null)
   const [password, setPassword] = React.useState("")
   const [output, setOutput] = React.useState<string | null>(null)
-  const [group, setGroup] = React.useState<string | null>(null)
   const [revision, setRevision] = React.useState(0)
   const operation = React.useRef(false)
   const [activeAction, setActiveAction] = React.useState<string | null>(null)
@@ -153,7 +150,6 @@ export function TaskRecordsPanel({
       const plan = buildRecordRetryPlan(selected, paths, root, {
         password,
         output,
-        group,
       })
       if (plan.kind !== "recovery") {
         const id = crypto.randomUUID()
@@ -460,11 +456,6 @@ export function TaskRecordsPanel({
                 />
                 {!selected.operation || selected.operation === "recovery" ? (
                   <>
-                    <DictionaryGroupSelect
-                      value={group}
-                      onChange={setGroup}
-                      disabled={busy}
-                    />
                     <p className="text-xs break-all text-muted-foreground">
                       {output
                         ? `输出父目录：${output}`
@@ -807,7 +798,6 @@ export function TaskRecordsPanel({
                             setSelected(row)
                             setPassword("")
                             setOutput(null)
-                            setGroup(row.dictionaryGroup)
                             setError(null)
                           }}
                         >

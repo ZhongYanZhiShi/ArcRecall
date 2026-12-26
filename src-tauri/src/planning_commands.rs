@@ -54,23 +54,12 @@ pub(crate) async fn processing_preset_apply(
     name: String,
 ) -> Result<ProcessingPreset, String> {
     let path = state.paths.root.join("processing-presets.db");
-    let dictionary = state.dictionary.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let preset = ProcessingPresetStore::open(&path)?
             .list()?
             .into_iter()
             .find(|p| p.name == name)
             .ok_or("预设已不存在，请刷新列表。")?;
-        if let Some(group) = &preset.dictionary_group
-            && !dictionary
-                .lock()
-                .map_err(|e| e.to_string())?
-                .groups()
-                .map_err(|e| e.to_string())?
-                .contains(group)
-        {
-            return Err("预设中的字典分组已删除，请调整当前选项后覆盖保存预设。".into());
-        }
         if let Some(output) = &preset.output_directory
             && !std::path::Path::new(output).is_dir()
         {

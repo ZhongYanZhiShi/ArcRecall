@@ -15,7 +15,6 @@ async function setup(page, names = ["第一.zip", "第二.zip", "第三.zip"]) {
       outputDirectory: "D:/整理",
       recursive: false,
       computeMode: "cpuOnly",
-      dictionaryGroup: null,
       openWhenDone: false,
     }
     const task = (request, running) => ({
@@ -143,7 +142,6 @@ async function setup(page, names = ["第一.zip", "第二.zip", "第三.zip"]) {
             engine: {},
             logging: { level: "info", maxDiskMib: 25 },
           }
-        if (command === "dictionary_groups") return []
         if (command === "dictionary_count") return 0
         return null
       },
@@ -866,7 +864,6 @@ test("队列等待项可调序、应用预设和批量移除，修改按新顺�
     outputDirectory: "D:/整理",
     recursive: false,
     computeMode: "cpuOnly",
-    dictionaryGroup: null,
     openWhenDone: false,
   })
   expect(saved.items[0].options).toBeUndefined()

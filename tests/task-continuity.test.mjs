@@ -106,7 +106,7 @@ test("保存确认等待写入期间的编辑，恢复原内容仍覆盖中间�
   assert.deepEqual(stored, [])
 })
 
-test("队列记忆保留字典范围但排除重试密码", () => {
+test("队列记忆排除废弃字段和重试密码", () => {
   const rows = journalItems({
     items: [
       {
@@ -120,7 +120,7 @@ test("队列记忆保留字典范围但排除重试密码", () => {
       },
     ],
   })
-  assert.equal(rows[0].options.dictionaryGroup, "资料分组")
+  assert.equal(Object.hasOwn(rows[0].options, "dictionaryGroup"), false)
   assert.ok(!JSON.stringify(rows).includes("temporary-secret"))
 })
 

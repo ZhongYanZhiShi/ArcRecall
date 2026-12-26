@@ -460,6 +460,16 @@ pub fn run() {
             apply_logging_settings(&logger, &loaded_settings.logging)
                 .map_err(|e| format!("configure log store: {e}"))?;
             install_panic_logger(Arc::clone(&logger));
+            if let Err(error) = dictionary.remove_legacy_groups() {
+                write_log(
+                    &logger,
+                    LogLevel::Warn,
+                    "dictionary",
+                    "dictionary.metadata_migration_failed",
+                    "旧分组清理失败，下次启动时重试。",
+                    [("error".into(), error.to_string())],
+                );
+            }
             match migrate_legacy_history_passwords(&history) {
                 Ok(report) if report.migrated_count > 0 || report.failed_count > 0 => write_log(
                     &logger,
@@ -550,10 +560,6 @@ pub fn run() {
             backup_run_now,
             task_records_list,
             task_record_delete,
-            dictionary_groups,
-            dictionary_group_assign,
-            dictionary_group_delete,
-            dictionary_group_list,
             archive_preview,
             archive_preview_query,
             archive_preview_matches,

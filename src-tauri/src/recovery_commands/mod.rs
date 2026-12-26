@@ -31,13 +31,11 @@ pub(crate) use task::{RecoveryTaskHandle, RecoveryTaskStatus};
 static RECOVERY_TASK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct RecoveryStartRequest {
     #[serde(default)]
     checkpoint_id: Option<String>,
     queue_entry_id: Option<u32>,
-    #[serde(default)]
-    dictionary_group: Option<String>,
     archive_path: String,
     #[serde(default)]
     rescan_task_id: Option<String>,
@@ -108,7 +106,6 @@ pub(crate) async fn recovery_start(
             "gpuPreferred"
         }
         .into(),
-        dictionary_group: request.dictionary_group.clone(),
         pending_archive_paths: Vec::new(),
         skipped_scan_directories: Vec::new(),
         ..Default::default()
@@ -155,7 +152,6 @@ async fn recovery_start_inner(
         request.output_directory = Some(checkpoint.output_directory);
         request.compute_mode = checkpoint.compute_mode;
         request.recursive = checkpoint.recursive;
-        request.dictionary_group = None;
         request.known_password = None;
         request.avoid_output_collision = true;
     }
@@ -209,7 +205,6 @@ async fn recovery_start_inner(
         request.avoid_output_collision = false;
         request.compute_mode = previous.compute_mode;
         request.recursive = true;
-        request.dictionary_group = previous.dictionary_group.clone();
         Some(resume)
     } else {
         None
@@ -272,17 +267,6 @@ async fn recovery_start_inner(
         .map_err(|error| error.to_string())?
         .recovery;
 
-    if let Some(group) = &request.dictionary_group {
-        let groups = state
-            .dictionary
-            .lock()
-            .map_err(|e| e.to_string())?
-            .groups()
-            .map_err(|e| e.to_string())?;
-        if !groups.contains(group) {
-            return Err("所选字典分组已不存在，请重新选择。".into());
-        }
-    }
     let task_id = next_recovery_task_id();
     let work_directory = state.recovery_session.directory().join(&task_id);
     let dictionary_path = work_directory.join("dictionary.txt");
@@ -311,7 +295,6 @@ async fn recovery_start_inner(
 
     let status = Arc::new(Mutex::new(RecoveryTaskStatus {
         task_id: task_id.clone(),
-        dictionary_group: request.dictionary_group.clone(),
         phase: RecoveryPhase::Preparing,
         running: true,
         completed: false,
@@ -473,11 +456,7 @@ async fn recovery_start_inner(
                         RecoveryError::Message(format!("打开全局字典失败：{error}"))
                     })?;
                 let candidate_count = store
-                    .export_wordlist_group(
-                        &dictionary_path,
-                        &dictionary_cancellation,
-                        request.dictionary_group.as_deref(),
-                    )
+                    .export_wordlist_with_cancellation(&dictionary_path, &dictionary_cancellation)
                     .map_err(|error| match error {
                         DictionaryError::Cancelled => RecoveryError::Cancelled,
                         other => RecoveryError::Message(format!("准备恢复字典失败：{other}")),

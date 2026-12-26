@@ -7,6 +7,8 @@ use tauri::State;
 
 use crate::AppState;
 
+const REIMPORT_REASON: &str = "此任务使用了旧版字典范围，请移除后重新添加。";
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct QueueEntry {
@@ -19,6 +21,8 @@ pub(crate) struct QueueEntry {
     stamp: Option<Vec<SourceStamp>>,
     #[serde(default)]
     blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    requires_reimport: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq)]
@@ -41,10 +45,31 @@ struct QueueOptions {
     recursive: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     compute_mode: Option<RecoveryComputeMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    dictionary_group: Option<String>,
+    #[serde(
+        default,
+        rename = "dictionaryGroup",
+        skip_serializing,
+        deserialize_with = "read_old_scope"
+    )]
+    legacy_scoped: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open_when_done: Option<bool>,
+}
+
+// Distinguish the legacy null (all entries) from a missing, current field.
+fn read_old_scope<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<bool>, D::Error> {
+    Ok(Some(Option::<String>::deserialize(de)?.is_some()))
+}
+
+impl QueueEntry {
+    fn retire_legacy_scope(&mut self) -> bool {
+        // Keep a block across saves and worker completion without retaining a name.
+        let Some(scoped) = self.options.as_mut().and_then(|o| o.legacy_scoped.take()) else {
+            return false;
+        };
+        self.requires_reimport |= scoped;
+        true
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -122,11 +147,18 @@ impl QueueJournal {
         if fs::metadata(&self.path).map_err(|e| e.to_string())?.len() > 4 * 1024 * 1024 {
             return Err("任务记录过大，请关闭任务记忆后重新启用。".into());
         }
-        let journal: Journal =
+        let mut journal: Journal =
             serde_json::from_slice(&fs::read(&self.path).map_err(|e| e.to_string())?)
                 .map_err(|_| "任务记录损坏，请关闭任务记忆后重新启用。".to_string())?;
         if journal.version != 1 || journal.items.len() > 200 {
             return Err("任务记录版本或数量无效。".into());
+        }
+        let mut migrated = false;
+        for item in &mut journal.items {
+            migrated |= item.retire_legacy_scope();
+        }
+        if migrated {
+            self.write(&journal)?;
         }
         Ok(journal)
     }
@@ -150,6 +182,10 @@ impl QueueJournal {
         for entry in &mut journal.items {
             if matches!(entry.state, QueueState::Analyzing | QueueState::Running) {
                 entry.state = QueueState::Waiting;
+            }
+            if entry.requires_reimport {
+                entry.blocked_reason = Some(REIMPORT_REASON.into());
+                continue;
             }
             entry.blocked_reason = match source_stamp(&entry.path) {
                 Ok(stamp) if entry.stamp.as_ref() == Some(&stamp) => None,
@@ -179,14 +215,20 @@ impl QueueJournal {
             if !ids.insert(item.id) || item.path.len() > 32768 {
                 return Err("任务记录无效。".into());
             }
-            if item.stamp.is_none() {
-                item.stamp = previous
-                    .items
-                    .iter()
-                    .find(|old| old.id == item.id && old.path == item.path)
-                    .and_then(|old| old.stamp.clone());
+            item.retire_legacy_scope();
+            if let Some(old) = previous
+                .items
+                .iter()
+                .find(|old| old.id == item.id && old.path == item.path)
+            {
+                item.requires_reimport |= old.requires_reimport;
+                if item.stamp.is_none() {
+                    item.stamp.clone_from(&old.stamp);
+                }
             }
-            if item.stamp.is_none() {
+            if item.requires_reimport {
+                item.blocked_reason = Some(REIMPORT_REASON.into());
+            } else if item.stamp.is_none() {
                 match source_stamp(&item.path) {
                     Ok(stamp) => item.stamp = Some(stamp),
                     Err(error) => item.blocked_reason = Some(error),
@@ -234,6 +276,9 @@ impl QueueJournal {
             .iter()
             .find(|entry| entry.id == id)
             .ok_or("未找到任务记录，请重新添加任务。")?;
+        if entry.requires_reimport {
+            return Err(REIMPORT_REASON.into());
+        }
         if entry.stamp.as_ref() != Some(&source_stamp(path)?) {
             return Err("源文件或分卷已改变，请移除后重新添加。".into());
         }
@@ -284,6 +329,7 @@ mod tests {
             options: None,
             stamp: None,
             blocked_reason: None,
+            requires_reimport: false,
         }
     }
 
@@ -302,6 +348,61 @@ mod tests {
         assert_eq!(store.load().unwrap().items[0].state, QueueState::Success);
         store.save(false, vec![]).unwrap();
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn old_scoped_entries_remain_visible_but_cannot_be_run_with_different_options() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("空归档.zip");
+        let mut bytes = vec![b'P', b'K', 5, 6];
+        bytes.resize(22, 0);
+        fs::write(&source, bytes).unwrap();
+        let path = root.path().join("queue.json");
+        let mut store = QueueJournal::new(path.clone());
+        let mut item = entry(source.to_str().unwrap());
+        item.options = Some(QueueOptions {
+            recursive: Some(false),
+            ..Default::default()
+        });
+        store.save(true, vec![item.clone()]).unwrap();
+        let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        old["items"][0]["options"]["dictionaryGroup"] = serde_json::Value::Null;
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        assert!(store.load().unwrap().items[0].blocked_reason.is_none());
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("dictionaryGroup")
+        );
+        old["items"][0]["options"]["dictionaryGroup"] = serde_json::json!("旧版范围");
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.items[0].blocked_reason.as_deref(),
+            Some(REIMPORT_REASON)
+        );
+        assert_eq!(
+            loaded.items[0].options.as_ref().unwrap().recursive,
+            Some(false)
+        );
+        assert!(
+            !serde_json::to_string(&loaded)
+                .unwrap()
+                .contains("dictionaryGroup")
+        );
+        store.save(true, vec![item.clone()]).unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("旧版范围"));
+        assert_eq!(
+            store.validate(item.id, &item.path).unwrap_err(),
+            REIMPORT_REASON
+        );
+        assert_eq!(
+            store.load().unwrap().items[0].blocked_reason.as_deref(),
+            Some(REIMPORT_REASON)
+        );
+        store.save(true, vec![]).unwrap();
+        store.save(true, vec![item.clone()]).unwrap();
+        store.validate(item.id, &item.path).unwrap();
     }
 
     #[test]

@@ -111,11 +111,9 @@ Pre-existing output directories and trees containing links or NTFS directory dat
 
 ## Dictionaries and checkpoints
 
-### Choose a dictionary group
+ArcRecall uses one local dictionary. Upgrading or restoring an older backup preserves passwords and success counts. A password that belonged to multiple groups still appears only once. The upgrade removes old groups without creating a separate backup of group information. Existing presets and task records remain readable. Their former group settings no longer apply.
 
-The default scope includes all dictionaries. Choose a group in the extraction options to limit dictionary checks for a task or batch. Use **Manage groups** to assign existing candidates. Candidates may belong to multiple groups. Adding or importing while a group is selected assigns candidates to that group; removing membership or deleting a group preserves the candidates. Groups are included in dictionary backups; restoring an older backup clears existing groups.
-
-Known and locally remembered passwords still take precedence over the selected dictionary. A missing group must be reselected and never silently falls back to the full dictionary.
+Remove and re-add any queued item that previously used a specific group. Saved checkpoints keep their original snapshots.
 
 ### Read progress
 
@@ -127,7 +125,7 @@ During dictionary recovery, 7-Zip shows the current candidate index and checked 
 
 Password searches can be resumed from **Continue password recovery** on the extraction page. 7-Zip continues after the last verified candidate; Hashcat 7.1.2 and John use native restore files, with a retained complete copy in case a write is interrupted. Unsaved batches can be repeated; an engine without a checkpoint starts from its beginning.
 
-Resuming validates the entire volume set, frozen dictionary snapshot, executable and arguments. Later global dictionary/group changes do not change that snapshot. Root and nested archives have independent checkpoints; a nested entry resumes that archive directly and needs its source to remain at the original path. Extraction output is not a checkpoint; occupied destinations get a new directory.
+Resuming validates the entire volume set, frozen dictionary snapshot, executable and arguments. Later dictionary changes do not change that snapshot. Root and nested archives have independent checkpoints; a nested entry resumes that archive directly and needs its source to remain at the original path. Extraction output is not a checkpoint; occupied destinations get a new directory.
 
 Cancellation, exit and failures retain available materials; success or dictionary exhaustion removes them.
 
@@ -139,7 +137,7 @@ Local `recovery-checkpoints` storage contains candidate passwords and possibly e
 
 ### Reuse extraction settings
 
-**Processing presets** save output location, dictionary group, recursive extraction, compute mode and whether to open the output when done, without passwords. Save up to 100 presets; replacing an existing name requires confirmation. Applying a preset checks that its output directory and dictionary group still exist. Presets affect current options and subsequent imports, preserving dedicated options on queued tasks. They are stored in `processing-presets.db` and included in unified backups.
+**Processing presets** save output location, recursive extraction, compute mode and whether to open the output when done, without passwords. Save up to 100 presets; replacing an existing name requires confirmation. Applying a preset checks that its output directory is still accessible. Presets affect current options and subsequent imports, preserving dedicated options on queued tasks. They are stored in `processing-presets.db` and included in unified backups.
 
 ### Reorder, pause or stop a batch
 
@@ -209,7 +207,7 @@ Records in `task-records.db` are backed up without passwords, live candidates or
 
 ### Filter, export and delete
 
-Filter by filename or path, task type, status and local dates. Filters apply to all pages. Apply the search form before exporting; JSON/CSV exports include all matching records (up to 10,000 records / 64 MiB), with paths and dictionary groups excluded by default and no passwords. Enable path inclusion if needed.
+Filter by filename or path, task type, status and local dates. Filters apply to all pages. Apply the search form before exporting; JSON/CSV exports include all matching records (up to 10,000 records / 64 MiB), with paths excluded by default and no passwords. Enable path inclusion if needed.
 
 Confirm bulk deletion of selected records without deleting source/output files; running records are retained. Failed items from a historical batch check can be checked again as a new task.
 
@@ -221,7 +219,7 @@ Create an `.arcrecall` file under **Settings → Data**. **Protected history pas
 
 | Scope    | Data                                                                                                                                                      |
 | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Included | Dictionaries and groups, recovery history, extraction and compression presets, task records, update, logging, extraction and background preferences       |
+| Included | Local dictionary, recovery history, extraction and compression presets, task records, update, logging, extraction and background preferences              |
 | Excluded | Checkpoints, queues, engine paths, AI settings and keys, AI naming preferences, default compression passwords, context menu settings and backup schedules |
 
 ### Review what will be replaced

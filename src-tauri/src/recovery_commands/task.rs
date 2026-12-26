@@ -149,7 +149,6 @@ pub(super) fn archive_tree(
 pub(crate) struct RecoveryTaskStatus {
     pub(super) archive_tree: Vec<ArchiveTreeNode>,
     pub(super) task_id: String,
-    pub(super) dictionary_group: Option<String>,
     pub(super) phase: RecoveryPhase,
     pub(super) running: bool,
     pub(super) completed: bool,
@@ -245,7 +244,6 @@ impl RecoveryTaskStatus {
                 "gpuPreferred"
             }
             .into(),
-            dictionary_group: self.dictionary_group.clone(),
             pending_archive_paths: self
                 .pending_archive_paths
                 .iter()
@@ -539,7 +537,6 @@ mod tests {
 
     fn test_recovery_status() -> RecoveryTaskStatus {
         RecoveryTaskStatus {
-            dictionary_group: None,
             task_id: "test".into(),
             phase: RecoveryPhase::Preparing,
             running: true,

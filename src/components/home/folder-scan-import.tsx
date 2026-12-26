@@ -334,7 +334,7 @@ export function FolderScanImport({
                   </Button>
                 </div>
                 <p className="text-xs break-all text-muted-foreground">
-                  加入时使用当前选项：{options.dictionaryGroup ?? "全部字典"} ·{" "}
+                  加入时使用当前选项：
                   {options.recursive ? "递归解压" : "仅当前归档"} ·{" "}
                   {options.computeMode === "cpuOnly" ? "仅 CPU" : "GPU 优先"} ·
                   输出：{options.outputDirectory ?? "归档同级"}。单批最多 200

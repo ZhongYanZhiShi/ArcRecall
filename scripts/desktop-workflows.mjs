@@ -26,17 +26,8 @@ export async function verifyWorkflows({
   const dictionary = await invoke("dictionary_list", {
     query: { searchText: "", skip: 0, take: 100 },
   })
-  const matching = dictionary.entries.find((entry) => entry.value === password)
-  await invoke("dictionary_group_assign", {
-    name: "测试分组",
-    ids: [matching.id],
-  })
-  const filtered = await invoke("dictionary_group_list", {
-    name: "测试分组",
-    query: { searchText: "", skip: 0, take: 100 },
-  })
-  assert.equal(filtered.matchedCount, 1)
-  assert.equal(filtered.entries[0].value, password)
+  assert.equal(dictionary.matchedCount, 2)
+  assert.ok(dictionary.entries.some((entry) => entry.value === password))
   await assert.rejects(
     invoke("archive_preview", { path: archive, password: "incorrect" })
   )
@@ -193,7 +184,6 @@ export async function verifyWorkflows({
       archivePath: archive,
       recursive: true,
       computeMode: "cpuOnly",
-      dictionaryGroup: "测试分组",
       avoidOutputCollision: true,
     },
   })
@@ -217,24 +207,14 @@ export async function verifyWorkflows({
     )
     .toBe("success")
   const rows = await invoke("task_records_list", { skip: 0, failedOnly: false })
-  assert.equal(rows[0].dictionaryGroup, "测试分组")
+  assert.equal(Object.hasOwn(rows[0], "dictionaryGroup"), false)
   assert.ok(!JSON.stringify(rows).includes(password))
   assert.ok(
     !(await readFile(join(data, "task-records.db"))).includes(
       Buffer.from(password)
     )
   )
-  await invoke("dictionary_group_delete", { name: "测试分组" })
   assert.equal(await invoke("dictionary_count"), 2)
-  await assert.rejects(
-    invoke("recovery_start", {
-      request: { archivePath: archive, dictionaryGroup: "测试分组" },
-    })
-  )
-  assert.ok(
-    (await invoke("task_records_list", { skip: 0, failedOnly: true })).length >
-      0
-  )
   await page.getByRole("button", { name: "历史", exact: true }).click()
   await page.getByRole("button", { name: "任务记录", exact: true }).click()
   await expect(
@@ -245,6 +225,6 @@ export async function verifyWorkflows({
     animations: "disabled",
   })
   console.log(
-    "PASS: real dictionary scope, encrypted preview, recovery record persistence and secret exclusion"
+    "PASS: local dictionary, encrypted preview, recovery record persistence and secret exclusion"
   )
 }

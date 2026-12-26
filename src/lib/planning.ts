@@ -6,7 +6,6 @@ export type ProcessingOptions = {
   outputDirectory: string | null
   recursive: boolean
   computeMode: "cpuOnly" | "gpuPreferred"
-  dictionaryGroup: string | null
   openWhenDone: boolean
 }
 export type ProcessingPreset = ProcessingOptions & { name: string }

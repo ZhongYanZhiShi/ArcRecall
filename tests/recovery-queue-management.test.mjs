@@ -45,7 +45,6 @@ const preset = {
   outputDirectory: "D:/输出",
   recursive: false,
   computeMode: "cpuOnly",
-  dictionaryGroup: "资料分组",
   openWhenDone: false,
 }
 
@@ -222,7 +221,7 @@ test("选中等待项应用预设会重算输出目录，保留密码与源文�
   assert.equal(requests[0].outputDirectory, "D:/输出/资料")
   assert.equal(requests[0].knownPassword, "session-secret")
   assert.equal(requests[0].recursive, false)
-  assert.equal(requests[0].dictionaryGroup, "资料分组")
+  assert.equal(requests[0].computeMode, "cpuOnly")
 })
 
 for (const stage of ["analyze", "start"]) {
@@ -403,7 +402,7 @@ test("队列记忆按修改后的顺序保存预设选项并恢复，密码不�
     ["第三.zip", "第二.zip"]
   )
   assert.equal(stored.items[0].options.outputDirectory, "D:/输出")
-  assert.equal(stored.items[0].options.dictionaryGroup, "资料分组")
+  assert.equal(stored.items[0].options.computeMode, "cpuOnly")
   assert.equal(stored.items[0].options.openWhenDone, false)
   assert.equal(JSON.stringify(stored).includes("session-secret"), false)
   const restored = createRecoveryQueue(api())

@@ -11,7 +11,10 @@ pub struct ProcessingPreset {
     pub output_directory: Option<String>,
     pub recursive: bool,
     pub compute_mode: RecoveryComputeMode,
-    pub dictionary_group: Option<String>,
+    // Older snapshots stored this key even when no scope was selected.
+    #[doc(hidden)]
+    #[serde(default, rename = "dictionaryGroup", skip_serializing)]
+    pub legacy_scope: serde::de::IgnoredAny,
     pub open_when_done: bool,
 }
 
@@ -56,6 +59,11 @@ impl ProcessingPresetStore {
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS processing_presets(name TEXT PRIMARY KEY, payload TEXT NOT NULL);").map_err(|e| e.to_string())?;
+        crate::dictionary::legacy::migrate_options(
+            &conn,
+            "UPDATE processing_presets SET payload=json_remove(payload,'$.dictionaryGroup')
+             WHERE json_valid(payload) AND json_type(payload,'$.dictionaryGroup') IS NOT NULL",
+        )?;
         Ok(Self(conn))
     }
     pub fn list(&self) -> Result<Vec<ProcessingPreset>, String> {
@@ -130,7 +138,7 @@ mod tests {
             output_directory: None,
             recursive: true,
             compute_mode: RecoveryComputeMode::CpuOnly,
-            dictionary_group: None,
+            legacy_scope: Default::default(),
             open_when_done: false,
         };
         store.save(&preset, false).unwrap();
@@ -171,7 +179,7 @@ mod tests {
             output_directory: None,
             recursive: true,
             compute_mode: RecoveryComputeMode::CpuOnly,
-            dictionary_group: Some("资料".into()),
+            legacy_scope: Default::default(),
             open_when_done: false,
         };
         store.save(&preset, false).unwrap();

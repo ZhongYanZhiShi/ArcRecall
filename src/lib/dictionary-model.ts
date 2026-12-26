@@ -42,7 +42,6 @@ export type DictionaryImportProgress = {
 }
 
 export type DictionaryImportOptions = {
-  group?: string | null
   signal?: AbortSignal
   onProgress?: (progress: DictionaryImportProgress) => void
 }

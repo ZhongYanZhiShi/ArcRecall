@@ -97,7 +97,6 @@ type ExtractPageViewProps = {
   workflowTools?: React.ReactNode
   checkpointTool?: React.ReactNode
   queueMemorySettings?: React.ReactNode
-  dictionarySettings?: React.ReactNode
   outputMode: OutputMode
   setOutputMode: React.Dispatch<React.SetStateAction<OutputMode>>
   outputDir: string | null
@@ -160,7 +159,6 @@ export function ExtractPageView({
   checkpointTool,
   queueMemorySettings,
   diagnostics,
-  dictionarySettings,
   outputMode,
   setOutputMode,
   outputDir,
@@ -731,10 +729,6 @@ export function ExtractPageView({
                     onOpenEngineSettings={onOpenEngineSettings}
                   />
                 </FieldSet>
-              </section>
-              <section className="byte-options-group">
-                <h3>候选字典范围</h3>
-                {dictionarySettings}
               </section>
               {queueMemorySettings ? (
                 <section

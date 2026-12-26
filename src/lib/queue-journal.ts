@@ -8,7 +8,6 @@ export type JournalItem = Pick<
     outputDirectory?: string | null
     exactOutputDirectory?: string | null
     recursive?: boolean
-    dictionaryGroup?: string | null
     computeMode?: "gpuPreferred" | "cpuOnly"
     openWhenDone?: boolean
   }
@@ -30,7 +29,6 @@ export function journalItems(snapshot: QueueSnapshot): JournalItem[] {
             exactOutputDirectory: options.exactOutputDirectory,
             recursive: options.recursive,
             computeMode: options.computeMode,
-            dictionaryGroup: options.dictionaryGroup,
             openWhenDone: options.openWhenDone,
           }
         : undefined,

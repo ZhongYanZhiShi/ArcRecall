@@ -4,7 +4,7 @@ export function buildRecordRetryPlan(
   record: TaskRecord,
   paths: string[],
   root: boolean,
-  options: { password: string; output: string | null; group: string | null }
+  options: { password: string; output: string | null }
 ) {
   if (record.operation === "compression")
     throw new Error("请先将压缩记录加载到压缩页，再确认并开始。")
@@ -30,7 +30,6 @@ export function buildRecordRetryPlan(
     options: {
       recursive: record.recursive,
       computeMode: record.computeMode,
-      dictionaryGroup: options.group,
       knownPassword: options.password || null,
       ...(root && !options.output && record.outputDirectory
         ? { exactOutputDirectory: record.outputDirectory }

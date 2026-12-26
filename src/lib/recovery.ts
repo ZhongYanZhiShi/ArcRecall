@@ -88,7 +88,6 @@ export type ArchiveTreeNode = {
 
 export type RecoveryTaskStatus = {
   archiveTree?: ArchiveTreeNode[]
-  dictionaryGroup?: string | null
   taskId: string
   phase: RecoveryPhase
   running: boolean
@@ -157,7 +156,6 @@ export type RecoveryTaskStatus = {
 
 export type RecoveryStartRequest = {
   checkpointId?: string
-  dictionaryGroup?: string | null
   queueEntryId?: number
   rescanTaskId?: string
   archivePath: string

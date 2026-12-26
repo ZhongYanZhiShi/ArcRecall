@@ -68,7 +68,6 @@ fn render(
             record.selected_paths.clear();
             record.pending_archive_paths.clear();
             record.skipped_scan_directories.clear();
-            record.dictionary_group = None;
             if let Some(compression) = &mut record.compression {
                 compression.options.output_directory = None;
                 compression.base_name.clear();
