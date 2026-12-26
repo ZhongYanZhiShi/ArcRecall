@@ -1108,7 +1108,7 @@ export function CompressPageView({
                           系统凭据保存 · 不写入日志
                         </span>
                       </div>
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <InputGroup className="min-w-[min(100%,14rem)] flex-1">
                           <InputGroupInput
                             id="compression-password"
@@ -1141,7 +1141,7 @@ export function CompressPageView({
                         <Button
                           type="button"
                           variant="outline"
-                          size="icon-sm"
+                          size="icon"
                           onClick={() => void handleSavePermanentPassword()}
                           disabled={
                             draftLocked || !permanentPasswordReady || !password
@@ -1170,7 +1170,7 @@ export function CompressPageView({
                             <Button
                               type="button"
                               variant="ghost"
-                              size="icon-sm"
+                              size="icon"
                               onClick={() => setDeletePasswordOpen(true)}
                               disabled={draftLocked}
                               aria-label="删除永久密码"

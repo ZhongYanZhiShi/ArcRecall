@@ -862,7 +862,6 @@ const HistoryEntry = React.memo(function HistoryEntry({
           {entry.outputDirectory ? (
             <Button
               variant="outline"
-              size="sm"
               disabled={busy}
               onClick={() => onOpenPath(entry.outputDirectory!, "output")}
             >

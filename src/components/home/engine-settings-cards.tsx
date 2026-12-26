@@ -320,7 +320,6 @@ export function ExtractionBehaviorSettings({
                     form="recovery-scan-limit-form"
                     className="min-w-24 scroll-my-4"
                     variant="outline"
-                    size="sm"
                     disabled={settingsBusy || appSettings === null}
                     aria-busy={settingsBusy && message === "正在保存扫描上限…"}
                   >
@@ -334,7 +333,6 @@ export function ExtractionBehaviorSettings({
                   <Button
                     type="button"
                     variant="ghost"
-                    size="sm"
                     disabled={settingsBusy || !scanLimitDirty}
                     onClick={onDiscardScanLimit}
                   >

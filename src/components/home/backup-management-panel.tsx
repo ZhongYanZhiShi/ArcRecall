@@ -86,7 +86,6 @@ export function BackupManagementPanel({
           </p>
           <div className="flex flex-wrap items-end gap-2">
             <Button
-              size="sm"
               variant="outline"
               disabled={locked}
               onClick={() =>
@@ -106,7 +105,7 @@ export function BackupManagementPanel({
             >
               选择备份目录
             </Button>
-            <label className="text-xs">
+            <label className="flex flex-col gap-1 text-xs">
               备份频率
               <select
                 className="block h-9 rounded-md border bg-background px-2 text-sm"
@@ -121,7 +120,7 @@ export function BackupManagementPanel({
                 <option value={168}>每周</option>
               </select>
             </label>
-            <label className="text-xs">
+            <label className="flex flex-col gap-1 text-xs">
               保留份数
               <Input
                 className="w-24"
@@ -137,7 +136,6 @@ export function BackupManagementPanel({
               />
             </label>
             <Button
-              size="sm"
               disabled={locked}
               onClick={() =>
                 void run(async () => {

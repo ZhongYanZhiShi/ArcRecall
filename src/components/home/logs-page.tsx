@@ -470,7 +470,6 @@ export function LogsPage() {
         >
           <Button
             variant="ghost"
-            size="sm"
             aria-pressed={level === "attention"}
             onClick={() => {
               setLevel("attention")
