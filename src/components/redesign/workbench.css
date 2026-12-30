@@ -485,10 +485,10 @@ html.byte.light {
 }
 .byte-layer {
   display: grid;
-  grid-template-columns: 54px 110px minmax(0, 1fr) 80px;
+  grid-template-columns: 32px 48px minmax(0, 1fr) auto;
   align-items: center;
   gap: 16px;
-  padding: 15px 0;
+  padding: 15px 16px;
   border-top: 1px solid var(--border);
   font-size: 14px;
 }
@@ -496,17 +496,22 @@ html.byte.light {
   border-bottom: 1px solid var(--border);
 }
 .byte-layer-status {
-  text-align: right;
+  display: inline-flex;
+  align-items: center;
+  justify-content: end;
+  gap: 5px;
+  white-space: nowrap;
   color: var(--muted-foreground);
 }
 .byte-layer[data-state="running"] {
   background: color-mix(in oklab, var(--primary) 5%, transparent);
+  box-shadow: inset 2px 0 var(--primary);
 }
 .byte-layer[data-state="running"] .byte-layer-status {
-  color: var(--foreground);
+  color: var(--primary);
 }
 .byte-layer[data-state="done"] .byte-layer-status {
-  color: var(--primary);
+  color: var(--muted-foreground);
 }
 .byte-layer[data-state="blocked"] .byte-layer-status {
   color: var(--warning);
@@ -558,7 +563,18 @@ html.byte.light {
   & .byte-queue-selection [data-slot="button"] {
     height: 28px;
   }
-  @container (max-width: 364px) {
+  @container (max-width: 324px) {
+    & .byte-queue-header [data-slot="button"] {
+      font-size: 12px;
+      padding-inline: 6px;
+    }
+  }
+  @container (max-width: 300px) {
+    & .byte-queue-header [data-slot="button"] svg {
+      display: none;
+    }
+  }
+  @container (max-width: 400px) {
     & > ol > li:has(.byte-queue-cancel) {
       display: grid;
       grid-template-columns: auto minmax(0, 1fr) auto auto;
@@ -732,7 +748,8 @@ html.byte.light {
     grid-template-columns: minmax(0, 1fr);
   }
   .byte-layer {
-    grid-template-columns: 30px 46px minmax(0, 1fr) 54px;
+    grid-template-columns: 24px 38px minmax(0, 1fr) auto;
+    padding-inline: 10px;
     gap: 8px;
     font-size: 12px;
   }
@@ -858,6 +875,10 @@ html.byte.light {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.byte-archive-origin:only-child {
+  min-height: 32px;
+  margin-bottom: 0;
 }
 .byte .byte-archive-heading .byte-lead {
   font-size: clamp(32px, 3.65vw, 52px);
@@ -1627,9 +1648,9 @@ html.byte.light {
           }
         }
         & .byte-layer {
-          grid-template-columns: 32px 48px minmax(0, 1fr) 48px;
+          grid-template-columns: 24px 38px minmax(0, 1fr) auto;
           gap: 6px;
-          padding-block: 8px;
+          padding: 8px 10px;
         }
         & .byte-result-metrics {
           & > div {

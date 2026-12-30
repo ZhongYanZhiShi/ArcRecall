@@ -24,6 +24,10 @@ export const RECOVERY_PHASE_LABELS: Record<RecoveryPhase, string> = {
 
 const COUNT_FORMATTER = new Intl.NumberFormat("zh-CN")
 
+export function archiveLayerNumber(recursiveDepth: number): number {
+  return recursiveDepth + 1
+}
+
 export function hasIncompleteRecursiveScan(task: RecoveryTaskStatus): boolean {
   return Boolean(
     task.skippedScanDirectories?.length ||
@@ -64,9 +68,6 @@ export function recoveryComputeSummary(
   }
   if (task?.running) {
     if (task.phase === "savingRecord") return "正在保存任务记录…"
-    if (task.rootExtractionCompleted) {
-      return `主归档已解压，正在递归检查：${task.engine || "7-Zip"}`
-    }
     return `当前正在使用：${task.engine || "7-Zip CPU 基础校验"}`
   }
   if (task?.completed) {

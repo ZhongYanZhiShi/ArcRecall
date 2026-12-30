@@ -3,9 +3,12 @@
 import * as React from "react"
 
 import {
+  archiveLayerNumber,
   archiveNameFromPath,
   formatFileSize,
 } from "@/components/home/recovery-view-utils"
+import { FullText } from "@/components/home/full-text"
+import { Spinner } from "@/components/ui/spinner"
 import type { ArchiveAnalysis, RecoveryTaskStatus } from "@/lib/recovery"
 
 type ArchiveLayer = {
@@ -16,6 +19,17 @@ type ArchiveLayer = {
   size?: string
   state: "unknown" | "done" | "running" | "blocked" | "waiting"
   progress?: number
+}
+
+function layerStatus(layer: ArchiveLayer, phase?: RecoveryTaskStatus["phase"]) {
+  if (layer.state === "done") return "✓ 已解包"
+  if (layer.state === "blocked") return "待处理"
+  if (layer.state !== "running") return "—"
+  if (phase === "extracting") return "解压中"
+  if (phase === "recursive") return "扫描中"
+  return layer.progress === undefined
+    ? "处理中"
+    : `${Math.round(layer.progress * 100)}%`
 }
 
 /** Only paths observed by the real task appear here; unopened contents stay unknown. */
@@ -99,32 +113,29 @@ export function ArchiveStage({
             className="byte-layer"
           >
             <span className="byte-layer-depth font-mono text-muted-foreground">
-              {layer.depth === null ? "—" : `L${layer.depth + 1}`}
+              {layer.depth === null
+                ? "—"
+                : `L${archiveLayerNumber(layer.depth)}`}
             </span>
             <span className="byte-layer-format font-mono text-primary">
               {layer.format ?? "—"}
             </span>
-            <span
-              className="min-w-0 truncate"
-              title={root ? layer.id : undefined}
-            >
-              {layer.name}
+            <span className="flex min-w-0 items-center">
+              <FullText text={layer.id} label={layer.name} />
               {layer.size ? (
-                <span className="ml-3 font-mono text-xs text-muted-foreground">
+                <span className="ml-3 shrink-0 font-mono text-xs text-muted-foreground">
                   {layer.size}
                 </span>
               ) : null}
             </span>
             <span className="byte-layer-status font-mono text-xs">
-              {layer.state === "done"
-                ? "✓ 已解包"
-                : layer.state === "running"
-                  ? layer.progress !== undefined
-                    ? `${Math.round(layer.progress * 100)}%`
-                    : "处理中"
-                  : layer.state === "blocked"
-                    ? "待处理"
-                    : "—"}
+              {layer.state === "running" && (
+                <Spinner
+                  aria-hidden
+                  className="size-3.5 motion-reduce:animate-none"
+                />
+              )}
+              {layerStatus(layer, task?.phase)}
             </span>
           </li>
         ))}

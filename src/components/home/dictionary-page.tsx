@@ -322,27 +322,23 @@ export function DictionaryPage() {
     void runBusy("正在查询候选…", async () => {
       const result = await loadEntries(searchText, 0)
       if (addIfMissing && searchText.trim()) {
-        const options = { id: "dictionary-action", duration: 4_000 }
         if (result.entries.some((entry) => entry.value === searchText)) {
-          toast.info("该密码已在字典中。", options)
           return
         }
         // The store also deduplicates matches outside the visible page.
         const summary = await addDictionaryCandidates([searchText])
+        const options = { id: "dictionary-action", duration: 4_000 }
         if (summary.invalidCount) {
           toast.error("密码过长，未自动添加。", options)
           return
         }
-        const message = summary.addedCount
-          ? "已自动添加到字典。"
-          : "该密码已在字典中。"
-        if (summary.addedCount) {
-          try {
-            await loadEntries(searchText, 0)
-          } catch {
-            toast.warning(`${message}列表刷新失败，请手动刷新。`, options)
-            return
-          }
+        if (!summary.addedCount) return
+        const message = "已自动添加到字典。"
+        try {
+          await loadEntries(searchText, 0)
+        } catch {
+          toast.warning(`${message}列表刷新失败，请手动刷新。`, options)
+          return
         }
         toast.success(message, options)
         return

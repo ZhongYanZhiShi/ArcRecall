@@ -442,10 +442,12 @@ test("查询仅在主动提交时添加缺失的完整密码，忽略空白与�
   await search.fill("资料")
   await search.press("Enter")
   await expect(rows).toHaveCount(2)
+  await expect(page.getByText("已自动添加到字典。")).toBeVisible()
+  await search.fill("资料 甲")
   await query.click()
-  await expect(page.locator("[data-sonner-toaster]")).toContainText(
-    "该密码已在字典中"
-  )
+  await expect(rows).toHaveCount(1)
+  await expect(rows.getByRole("button")).toHaveText("资料 甲")
+  expect(await page.getByText("该密码已在字典中。").count()).toBe(0)
   await search.fill("　 ")
   await query.click()
   await page.getByRole("button", { name: "清除搜索" }).click()

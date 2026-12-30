@@ -194,8 +194,14 @@ export function RecoveryQueuePanel({
       data-settled={settled}
       className="mt-3 shrink-0 rounded-2xl border bg-card p-3"
     >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="font-semibold">批次队列 · {queue.items.length} 项</p>
+      <div className="byte-queue-header flex flex-wrap items-center justify-between gap-2">
+        {queue.running ? (
+          <span className="text-xs text-muted-foreground tabular-nums">
+            队列 {queue.items.length}
+          </span>
+        ) : (
+          <p className="font-semibold">批次队列 · {queue.items.length} 项</p>
+        )}
         <div className="flex flex-wrap items-center gap-1">
           {queue.running ? (
             <>
@@ -220,6 +226,8 @@ export function RecoveryQueuePanel({
               <Button
                 size="sm"
                 variant="destructive"
+                className="border-destructive/55 bg-clip-border"
+                title={hasNext ? "停止批次，保留等待项" : undefined}
                 disabled={cancellingTask || stopping || savingLast}
                 aria-busy={stopping}
                 onClick={() => void recoveryQueue.stop()}
@@ -266,11 +274,6 @@ export function RecoveryQueuePanel({
           )}
         </div>
       </div>
-      {queue.running && hasNext && !queue.pauseRequested && !queue.stopping && (
-        <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
-          {showCancelCurrent && "取消当前项后继续下一项。"}停止批次保留等待项。
-        </p>
-      )}
       {queue.pauseRequested || queue.paused ? (
         <p role="status" className="mt-2 text-xs text-primary">
           {queue.pauseRequested
@@ -502,6 +505,7 @@ export function RecoveryQueuePanel({
                 size="sm"
                 variant="ghost"
                 className="byte-queue-cancel px-2 text-xs text-destructive hover:text-destructive"
+                title="取消当前项后继续下一项"
                 disabled={cancellingTask}
                 aria-busy={cancellingTask}
                 onClick={onCancelTask}

@@ -497,11 +497,102 @@ for (const source of ["队列详情", "详细过程"]) {
     await expect(dialog).toContainText(first)
     await page.keyboard.press("Escape")
     await expect(dialog).toBeHidden()
-    await expect(
-      page.getByRole("heading", { name: "参考资料.zip" })
-    ).toBeVisible()
+    await expect(page.locator(".byte-archive-origin")).toContainText(
+      "参考资料.zip"
+    )
   })
 }
+
+test("嵌套解压仅在当前层显示进度，长文件名单行显示且事件层号一致", async ({
+  page,
+}) => {
+  const panel = await setup(page, [
+    "项目资料.zip",
+    "参考文档.zip",
+    "素材库.zip",
+    "附件.zip",
+    "照片.zip",
+  ])
+  const layers = page.getByLabel("已识别归档层级")
+  const active = layers.locator('[data-state="running"]')
+  await panel.getByRole("button", { name: "按顺序处理 5 项" }).click()
+  await expect(active).toContainText("L1")
+  await page.evaluate(() => {
+    const archivePath =
+      "C:/资料/项目资料/[测试分组] 场景素材与动画渲染资源合集 2026-11 完整归档及附件.7z"
+    window.queueTaskOverrides = {
+      "C:/资料/项目资料.zip": {
+        recursiveEnabled: true,
+        recursiveDepth: 1,
+        rootExtractionCompleted: true,
+        currentArchivePath: archivePath,
+        currentArchiveFormatLabel: "7z",
+        scannedFileCount: 3,
+        extractedNestedArchiveCount: 1,
+        elapsedMs: 52000,
+        engine: "7-Zip",
+        message: "正在解压嵌套归档到目标目录",
+        events: [
+          {
+            sequence: 1,
+            phase: "extracting",
+            archivePath,
+            recursiveDepth: 1,
+            engine: "7-Zip",
+            elapsedMs: 51000,
+            message: "正在解压嵌套归档",
+          },
+        ],
+      },
+    }
+  })
+  await expect(active).toContainText("L2")
+  await expect(active).toContainText("解压中")
+  await expect(layers.locator('[data-slot="spinner"]')).toHaveCount(1)
+  await expect(page.locator(".byte-archive-origin")).toContainText(
+    "项目资料.zip"
+  )
+  await expect(page.locator(".byte-archive-heading h1")).toHaveCount(0)
+  const result = page.locator('[data-slot="recovery-result"]')
+  await expect(result).toContainText("已检查 3 个文件")
+  await expect(result).not.toContainText(
+    /递归处理|当前第|正在解压嵌套归档|场景素材/
+  )
+  const pause = panel.getByRole("button", { name: "当前项完成后暂停" })
+  const stop = panel.getByRole("button", { name: "停止批次" })
+  const box = await pause.boundingBox()
+  await expect(stop).toBeVisible()
+  expect(await stop.boundingBox()).toMatchObject({
+    height: box.height,
+    y: box.y,
+  })
+  await page.mouse.move(0, 0)
+  await page.screenshot({ path: test.info().outputPath("nested-layers.png") })
+  await result.getByRole("button", { name: /详细过程/ }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog).toContainText("第 2 层")
+  await expect(dialog).toContainText("正在解压嵌套归档到目标目录")
+  await page.keyboard.press("Escape")
+  await expect(dialog).toBeHidden()
+  await page.setViewportSize({ width: 640, height: 426 })
+  expect((await panel.locator(".byte-queue-header").boundingBox()).height).toBe(
+    box.height
+  )
+  const file = active.locator("[data-full-text]")
+  expect(
+    await file.evaluate(
+      (el) =>
+        el.scrollWidth > el.clientWidth && el.scrollHeight === el.clientHeight
+    )
+  ).toBe(true)
+  await expect(active.locator(".byte-layer-status")).toBeInViewport({
+    ratio: 1,
+  })
+  await file.hover()
+  const tooltip = page.locator('[data-slot="tooltip-content"]')
+  await expect(tooltip).toBeVisible()
+  await expect(tooltip).toContainText("完整归档及附件.7z")
+})
 
 test("批次运行时取消当前项会继续下一项，停止批次保留等待项", async ({
   page,

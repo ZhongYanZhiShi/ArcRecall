@@ -4,6 +4,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  Clock3,
   Copy,
   Eye,
   EyeOff,
@@ -14,6 +15,7 @@ import {
 import * as React from "react"
 
 import {
+  archiveLayerNumber,
   archiveNameFromPath,
   formatCompactElapsed,
   formatCount,
@@ -96,13 +98,10 @@ export function RecoveryTaskResult({
       task.extractedNestedArchiveCount > 0 ||
       task.skippedNestedArchiveCount > 0)
   const elapsedLabel = formatElapsed(task.elapsedMs)
-  const processingNested =
-    task.running &&
-    task.rootExtractionCompleted &&
-    task.phase !== "savingRecord"
-  const activePhaseLabel = processingNested
-    ? "递归处理"
-    : task.success && incompleteScan
+  const layerProgress =
+    task.running && (task.phase === "extracting" || task.phase === "recursive")
+  const activePhaseLabel =
+    task.success && incompleteScan
       ? skippedDirectories.length > 0
         ? `解压完成，仍有 ${skippedDirectories.length} 个目录待扫描`
         : "解压完成，嵌套归档尚未全部处理"
@@ -264,11 +263,10 @@ export function RecoveryTaskResult({
           </dl>
         ) : null}
         <div className="min-w-0 flex-1">
-          {!finished && (
+          {!finished && !layerProgress && (
             <div className="flex flex-wrap items-center gap-2">
-              {task.running ? (
-                <Spinner />
-              ) : (
+              {task.running && task.phase === "savingRecord" && <Spinner />}
+              {!task.running && (
                 <CircleAlert
                   className={cn(
                     "size-4 shrink-0",
@@ -283,13 +281,13 @@ export function RecoveryTaskResult({
               </p>
               <Badge variant="outline" className="font-normal">
                 识别类型：
-                {task.running && task.phase !== "recursive"
+                {task.running
                   ? (task.currentArchiveFormatLabel ?? task.archiveFormatLabel)
                   : task.archiveFormatLabel}
               </Badge>
             </div>
           )}
-          {!task.success ? (
+          {!task.success && !layerProgress ? (
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
               {task.message}
             </p>
@@ -305,56 +303,56 @@ export function RecoveryTaskResult({
               task={task}
             />
           ) : null}
-          {processingNested ? (
-            <p className="mt-1 text-xs text-success-foreground">
-              主归档已完成，正在处理嵌套归档。
-            </p>
-          ) : null}
-          {hasCandidateProgress ||
-          (!task.completed && task.elapsedMs > 0 && !hasRecursiveProgress) ? (
+          {hasCandidateProgress ? (
             <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-              {hasCandidateProgress
-                ? `已尝试 ${formatCount(task.attemptedCount)} / ${formatCount(task.candidateCount)} 条候选${finished ? "" : " · "}`
-                : ""}
-              {!finished && <>用时 {elapsedLabel}</>}
+              已尝试 {formatCount(task.attemptedCount)} /{" "}
+              {formatCount(task.candidateCount)} 条候选
+              {!finished && <> · 用时 {elapsedLabel}</>}
             </p>
           ) : null}
-          {hasRecursiveProgress && !finished ? (
-            <div className="mt-1 flex flex-col gap-0.5 text-xs text-muted-foreground">
-              {!task.completed ? (
-                <p className="tabular-nums">
-                  已检查 {formatCount(task.scannedFileCount)} 个文件 · 已解开{" "}
-                  {formatCount(task.extractedNestedArchiveCount)} 个嵌套压缩包
-                  {task.skippedNestedArchiveCount > 0
-                    ? ` · 跳过 ${formatCount(task.skippedNestedArchiveCount)} 个`
-                    : ""}
-                  {!hasCandidateProgress && task.elapsedMs > 0
-                    ? ` · 用时 ${formatCompactElapsed(task.elapsedMs)}`
-                    : ""}
-                  {task.running && task.recursiveDepth > 0
-                    ? ` · 当前第 ${task.recursiveDepth} 层`
-                    : ""}
-                </p>
-              ) : null}
-              {task.running &&
-              task.recursiveDepth > 0 &&
-              task.currentArchivePath ? (
-                <p
-                  className="truncate"
-                  title={pathForDisplay(task.currentArchivePath)}
-                >
-                  {task.phase === "recursive" ? "正在扫描" : "正在处理"}：
-                  {archiveNameFromPath(task.currentArchivePath)}
-                </p>
-              ) : null}
-              {task.depthLimitReached ||
-              task.countLimitReached ||
-              task.budgetLimitReached ? (
-                <p className="text-warning-foreground">
-                  已达到递归安全限制，剩余嵌套归档未继续处理。
-                </p>
-              ) : null}
+          {task.running && (
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-2 py-2 text-xs text-muted-foreground tabular-nums">
+              {task.phase === "recursive" && task.rootExtractionCompleted && (
+                <span>正在扫描文件</span>
+              )}
+              {hasRecursiveProgress && (
+                <>
+                  <span>
+                    已检查{" "}
+                    <b className="font-medium text-foreground">
+                      {formatCount(task.scannedFileCount)}
+                    </b>{" "}
+                    个文件
+                  </span>
+                  <span>
+                    已解开{" "}
+                    <b className="font-medium text-foreground">
+                      {formatCount(task.extractedNestedArchiveCount)}
+                    </b>{" "}
+                    个嵌套包
+                  </span>
+                  {task.skippedNestedArchiveCount > 0 && (
+                    <span className="text-warning-foreground">
+                      已跳过 {formatCount(task.skippedNestedArchiveCount)} 个
+                    </span>
+                  )}
+                </>
+              )}
+              <span className="ml-auto inline-flex items-center gap-1.5 font-mono">
+                <Clock3 aria-hidden className="size-3.5" />
+                <span className="sr-only">用时</span>
+                {formatCompactElapsed(task.elapsedMs)}
+              </span>
             </div>
+          )}
+          {hasRecursiveProgress &&
+          !finished &&
+          (task.depthLimitReached ||
+            task.countLimitReached ||
+            task.budgetLimitReached) ? (
+            <p className="mt-1 text-xs text-warning-foreground">
+              已达到递归安全限制，剩余嵌套归档未继续处理。
+            </p>
           ) : null}
           {recoveryHint ? (
             <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl bg-muted/40 px-3 py-2">
@@ -471,6 +469,7 @@ function RecoveryProcessDetails({
   const events = task.events ?? []
 
   const hasProcess = Boolean(
+    task.running ||
     task.phase === "failed" ||
     (compact && task.archiveTree?.length) ||
     events.length ||
@@ -478,45 +477,54 @@ function RecoveryProcessDetails({
     retryPaths.length
   )
   const latest = events[0]
+  const showDescription = !compact && !task.running
 
   return (
     <>
       {hasProcess && (
         <div
           className={
-            compact
-              ? undefined
-              : "mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+            showDescription
+              ? "mt-2 flex min-w-0 items-center gap-2 rounded-lg border border-border/70 bg-muted/20 px-2.5 py-1.5"
+              : undefined
           }
         >
-          {!compact && (
+          {showDescription && (
             <>
               <ListTree className="size-3.5 shrink-0 text-muted-foreground" />
               <p className="min-w-0 flex-1 truncate text-xs text-muted-foreground">
                 {task.phase === "failed"
                   ? "查看失败原因与处理记录"
-                  : task.completed
-                    ? "查看扫描记录、目录与引擎详情"
-                    : latest
-                      ? `最近：${recoveryStageLabel(latest.phase, latest.engine)} · ${formatCompactElapsed(latest.elapsedMs)}`
-                      : "查看已完成和待处理归档"}
+                  : "查看扫描记录、目录与引擎详情"}
               </p>
             </>
           )}
           <Button
             type="button"
-            variant="ghost"
+            variant={task.running ? "outline" : "ghost"}
             size="sm"
-            className="h-8 shrink-0 rounded-md px-2 text-xs"
+            className={
+              task.running
+                ? "mt-2 h-11 w-full justify-start gap-2 border-border/70 text-xs font-normal"
+                : "h-8 shrink-0 rounded-md px-2 text-xs"
+            }
             aria-haspopup="dialog"
             onClick={() => onOpenChange(true)}
           >
-            {compact && <ListTree data-icon="inline-start" />}
+            {!showDescription && <ListTree data-icon="inline-start" />}
             详细过程
             {events.length > 0 && (
               <Badge variant="secondary" className="font-normal tabular-nums">
                 {events.length}
               </Badge>
+            )}
+            {task.running && (
+              <span className="ml-auto min-w-0 truncate text-muted-foreground">
+                {latest &&
+                  [latest.engine, formatCompactElapsed(latest.elapsedMs)]
+                    .filter(Boolean)
+                    .join(" · ")}
+              </span>
             )}
             <ChevronRight data-icon="inline-end" />
           </Button>
@@ -817,7 +825,7 @@ function RecoveryProcessDetails({
 function recoveryEventMetadata(event: RecoveryTaskEvent): string {
   const parts: string[] = []
   if (event.recursiveDepth > 0) {
-    parts.push(`第 ${event.recursiveDepth} 层`)
+    parts.push(`第 ${archiveLayerNumber(event.recursiveDepth)} 层`)
   }
   if (
     event.attemptedCount != null &&

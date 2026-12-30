@@ -9,6 +9,7 @@ import {
   Cpu,
   Eye,
   EyeOff,
+  FileArchive,
   FilePenLine,
   KeyRound,
   ListPlus,
@@ -362,6 +363,9 @@ export function ExtractPageView({
                 >
                   {!finished && (
                     <div className="byte-archive-origin flex items-center gap-2">
+                      {task?.running && (
+                        <FileArchive aria-hidden className="size-4 shrink-0" />
+                      )}
                       {task?.running &&
                         !queueRunning &&
                         task.taskId === reattachedTaskId && (
@@ -377,40 +381,33 @@ export function ExtractPageView({
                       />
                     </div>
                   )}
-                  <h1
-                    className={cn(
-                      "byte-lead",
-                      queueRunning && !finished && "line-clamp-2"
-                    )}
-                    data-phase={task?.phase}
-                    title={
-                      queueRunning && !finished && task
-                        ? archiveNameFromPath(
-                            task.currentArchivePath ?? task.archivePath
-                          )
-                        : undefined
-                    }
-                  >
-                    {finished && (
-                      <CircleCheck
-                        aria-hidden
-                        className="size-[0.9em] text-success-foreground"
-                      />
-                    )}
-                    {task?.phase === "exhausted"
-                      ? "需要密码"
-                      : task?.success && !task.running
-                        ? hasIncompleteRecursiveScan(task)
-                          ? "解压完成，仍有待处理项"
-                          : "解压完成"
-                        : task?.running && task.currentArchivePath
-                          ? `第 ${task.recursiveDepth + 1} 层 · ${archiveNameFromPath(task.currentArchivePath)}`
+                  {!task?.running && (
+                    <h1
+                      className={cn(
+                        "byte-lead",
+                        queueRunning && !finished && "line-clamp-2"
+                      )}
+                      data-phase={task?.phase}
+                    >
+                      {finished && (
+                        <CircleCheck
+                          aria-hidden
+                          className="size-[0.9em] text-success-foreground"
+                        />
+                      )}
+                      {task?.phase === "exhausted"
+                        ? "需要密码"
+                        : task?.success
+                          ? hasIncompleteRecursiveScan(task)
+                            ? "解压完成，仍有待处理项"
+                            : "解压完成"
                           : (analyzingName ??
                             analysis?.fileName ??
                             (task
                               ? archiveNameFromPath(task.archivePath)
                               : ""))}
-                  </h1>
+                    </h1>
+                  )}
                   {finished ? (
                     <div className="mt-3 flex min-w-0 items-center gap-3 text-sm">
                       <FullText
@@ -421,7 +418,7 @@ export function ExtractPageView({
                         识别类型：{task.archiveFormatLabel}
                       </span>
                     </div>
-                  ) : (
+                  ) : !task?.running ? (
                     <CardDescription className="mt-0.5 text-xs leading-relaxed">
                       {analyzingName
                         ? "正在识别格式…"
@@ -434,7 +431,7 @@ export function ExtractPageView({
                         </span>
                       )}
                     </CardDescription>
-                  )}
+                  ) : null}
                 </div>
                 {running && !queueRunning && (
                   <Button
