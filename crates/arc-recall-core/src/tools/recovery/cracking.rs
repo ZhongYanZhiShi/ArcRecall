@@ -9,7 +9,7 @@ use super::super::john::{SevenZipConverter, resolve_seven_zip_converter};
 use super::super::runner::{
     CancellationToken, ProcessRequest, run_process, strawberry_perl_path_entries,
 };
-use super::archive::{inspect_single_zip, stage_compact_zip};
+use super::archive::{extract_truncated_seven_zip_hash, inspect_single_zip, stage_compact_zip};
 use super::zipcrypto::ZipCryptoPreFilter;
 use super::{
     ArchiveFormat, RecoveryCapabilities, RecoveryComputeDevice, RecoveryComputeMode, RecoveryError,
@@ -20,6 +20,10 @@ use super::{
 };
 
 const MAX_CONVERTER_STAGE_COPY_BYTES: u64 = 64 * 1024 * 1024;
+/// Above this encrypted-stream size, `7z2john.pl` serializes more than 8 MiB of
+/// hex ciphertext and approaches the 16 MiB process output cap. Prefer the
+/// compact `$7z$128$` padding-attack hash when the header allows it.
+const SEVEN_ZIP_TRUNCATED_HASH_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 const PREFILTER_PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const PREFILTER_CHECKPOINT_BATCH: u64 = 50_000;
 
@@ -92,7 +96,27 @@ pub(super) fn recover_with_dictionary(
         ));
     }
 
-    let records = if format == ArchiveFormat::Zip && archive_paths.len() > 1 {
+    let truncated_seven_zip_hash = if format == ArchiveFormat::SevenZip && archive_paths.len() == 1
+    {
+        extract_truncated_seven_zip_hash(
+            &archive_paths[0],
+            SEVEN_ZIP_TRUNCATED_HASH_THRESHOLD_BYTES,
+        )
+    } else {
+        None
+    };
+
+    let records = if let Some(hash) = truncated_seven_zip_hash {
+        report(RecoveryUpdate::stage(
+            RecoveryPhase::Converting,
+            Some("7z AES 截断提取"),
+            "检测到超大未加密头 7z 归档，已提取 AES 截断短哈希（避免全量十六进制输出超限）。",
+        ));
+        Some(vec![HashRecord {
+            john_line: format!("archive:{hash}"),
+            hash,
+        }])
+    } else if format == ArchiveFormat::Zip && archive_paths.len() > 1 {
         // zip2john's central-directory reader only supports single-file ZIPs.
         // A hash obtained from one part is not evidence about the whole set.
         fallback_reasons.push("zip2john 不支持 ZIP 分卷，改用 7-Zip CPU 对完整分卷组验密".into());
@@ -127,7 +151,16 @@ pub(super) fn recover_with_dictionary(
     let mut verified_candidates = HashSet::new();
     let mut hashcat_covered_bytes: Option<usize> = None;
     let mut hashcat_attempted = false;
-    if let Some(records) = records.as_ref() {
+    let hashcat_unsupported_truncated_7z = records.as_ref().is_some_and(|list| {
+        !list.is_empty() && list.iter().all(|r| r.hash.starts_with("$7z$128$"))
+    });
+    if hashcat_unsupported_truncated_7z {
+        fallback_reasons
+            .push("Hashcat -m 11600 暂不支持 $7z$128$ 截断哈希，改用 John CPU 加速验密".into());
+    }
+    if let Some(records) = records.as_ref()
+        && !hashcat_unsupported_truncated_7z
+    {
         if tools.hashcat.is_file() {
             let hashcat_probe = probe_hashcat_devices(&tools.hashcat, Some(cancellation))?;
             let device_plan = hashcat_device_plan(compute_mode, hashcat_probe.availability);
@@ -231,6 +264,11 @@ pub(super) fn recover_with_dictionary(
                 if hashcat_attempted {
                     format!(
                         "Hashcat 未找到可用密码，正在用 John CPU 复跑 {} 条候选。",
+                        job.dictionary_count
+                    )
+                } else if hashcat_unsupported_truncated_7z {
+                    format!(
+                        "Hashcat 暂不支持 $7z$128$ 截断哈希，正在用 John CPU 加速尝试 {} 条候选。",
                         job.dictionary_count
                     )
                 } else {
@@ -782,13 +820,13 @@ fn run_internal_dictionary(
 
 struct StagedConverterInput {
     current_dir: PathBuf,
-    relative_arg: OsString,
-    temp_file: Option<PathBuf>,
+    relative_args: Vec<OsString>,
+    temp_files: Vec<PathBuf>,
 }
 
 impl Drop for StagedConverterInput {
     fn drop(&mut self) {
-        if let Some(path) = &self.temp_file {
+        for path in &self.temp_files {
             let _ = fs::remove_file(path);
         }
     }
@@ -796,7 +834,8 @@ impl Drop for StagedConverterInput {
 
 /// Cygwin-based Windows *2john binaries fail to open quoted non-ASCII filenames
 /// (e.g. filenames with both Chinese characters and spaces) and expand glob
-/// metacharacters in unquoted filenames.
+/// metacharacters in unquoted filenames. `7z2john.pl` also passes Windows paths
+/// through `File::Glob::bsd_glob`, which treats `[...]` as character classes.
 fn is_safe_cygwin_filename(name: &OsStr) -> bool {
     let Some(text) = name.to_str() else {
         return false;
@@ -805,6 +844,14 @@ fn is_safe_cygwin_filename(name: &OsStr) -> bool {
         && text
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_seven_zip_glob_path(path: &Path) -> bool {
+    let text = path_for_display(path);
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'\\' | b'/' | b':')
+        })
 }
 
 #[cfg(windows)]
@@ -908,8 +955,8 @@ fn prepare_converter_input(
             )?;
             return Ok(StagedConverterInput {
                 current_dir: job.work_directory.clone(),
-                relative_arg: Path::new(".").join(staged_name).into_os_string(),
-                temp_file: Some(staged_path),
+                relative_args: vec![Path::new(".").join(staged_name).into_os_string()],
+                temp_files: vec![staged_path],
             });
         }
     }
@@ -917,8 +964,8 @@ fn prepare_converter_input(
     if safe_name {
         return Ok(StagedConverterInput {
             current_dir: parent.to_path_buf(),
-            relative_arg: Path::new(".").join(filename).into_os_string(),
-            temp_file: None,
+            relative_args: vec![Path::new(".").join(filename).into_os_string()],
+            temp_files: Vec::new(),
         });
     }
 
@@ -929,8 +976,8 @@ fn prepare_converter_input(
         if fs::hard_link(&archive, &staged_path).is_ok() {
             return Ok(StagedConverterInput {
                 current_dir: job.work_directory.clone(),
-                relative_arg: Path::new(".").join(&staged_name).into_os_string(),
-                temp_file: Some(staged_path),
+                relative_args: vec![Path::new(".").join(&staged_name).into_os_string()],
+                temp_files: vec![staged_path],
             });
         }
     }
@@ -938,8 +985,8 @@ fn prepare_converter_input(
     if let Some(short_name) = windows_short_ascii_filename(&archive) {
         return Ok(StagedConverterInput {
             current_dir: parent.to_path_buf(),
-            relative_arg: Path::new(".").join(short_name).into_os_string(),
-            temp_file: None,
+            relative_args: vec![Path::new(".").join(short_name).into_os_string()],
+            temp_files: Vec::new(),
         });
     }
 
@@ -957,8 +1004,8 @@ fn prepare_converter_input(
             )?;
             return Ok(StagedConverterInput {
                 current_dir: job.work_directory.clone(),
-                relative_arg: Path::new(".").join(&staged_name).into_os_string(),
-                temp_file: Some(staged_path),
+                relative_args: vec![Path::new(".").join(&staged_name).into_os_string()],
+                temp_files: vec![staged_path],
             });
         }
     }
@@ -972,16 +1019,94 @@ fn prepare_converter_input(
         copy_for_converter_staging(&archive, &staged_path, cancellation)?;
         return Ok(StagedConverterInput {
             current_dir: job.work_directory.clone(),
-            relative_arg: Path::new(".").join(&staged_name).into_os_string(),
-            temp_file: Some(staged_path),
+            relative_args: vec![Path::new(".").join(&staged_name).into_os_string()],
+            temp_files: vec![staged_path],
         });
     }
 
     Ok(StagedConverterInput {
         current_dir: parent.to_path_buf(),
-        relative_arg: Path::new(".").join(filename).into_os_string(),
-        temp_file: None,
+        relative_args: vec![Path::new(".").join(filename).into_os_string()],
+        temp_files: Vec::new(),
     })
+}
+
+fn stage_seven_zip_converter_inputs(
+    job: &RecoveryJob,
+    archive_paths: &[PathBuf],
+    cancellation: &CancellationToken,
+) -> Result<Option<StagedConverterInput>, RecoveryError> {
+    if archive_paths.is_empty()
+        || archive_paths
+            .iter()
+            .all(|path| is_safe_seven_zip_glob_path(path))
+    {
+        return Ok(None);
+    }
+
+    if archive_paths.len() == 1 {
+        return prepare_converter_input(job, ArchiveFormat::SevenZip, cancellation).map(Some);
+    }
+
+    // Multi-volume 7z archives: avoid glob expansion in parent directories when
+    // all filenames are already safe.
+    if let Some(parent) = archive_paths[0].parent()
+        && archive_paths.iter().all(|path| {
+            path.parent() == Some(parent) && path.file_name().is_some_and(is_safe_cygwin_filename)
+        })
+    {
+        let relative_args = archive_paths
+            .iter()
+            .filter_map(|path| path.file_name())
+            .map(|name| Path::new(".").join(name).into_os_string())
+            .collect();
+        return Ok(Some(StagedConverterInput {
+            current_dir: parent.to_path_buf(),
+            relative_args,
+            temp_files: Vec::new(),
+        }));
+    }
+
+    // Otherwise hard-link every numeric-suffixed part into work_directory using
+    // safe ASCII names so 7z2john.pl's `bsd_glob` and volume ordering succeed.
+    let mut staged_parts = Vec::with_capacity(archive_paths.len());
+    let mut seen_names = HashSet::with_capacity(archive_paths.len());
+    for source in archive_paths {
+        let Some(ext) = source.extension().and_then(|value| value.to_str()) else {
+            return Ok(None);
+        };
+        if ext.is_empty() || !ext.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Ok(None);
+        }
+        let staged_name = format!("converter-input.7z.{ext}");
+        if !seen_names.insert(staged_name.clone()) {
+            return Ok(None);
+        }
+        staged_parts.push((source, staged_name));
+    }
+
+    if fs::create_dir_all(&job.work_directory).is_err() {
+        return Ok(None);
+    }
+    let mut temp_files = Vec::with_capacity(staged_parts.len());
+    let mut relative_args = Vec::with_capacity(staged_parts.len());
+    for (source, staged_name) in staged_parts {
+        let staged_path = job.work_directory.join(&staged_name);
+        let _ = fs::remove_file(&staged_path);
+        if fs::hard_link(source, &staged_path).is_err() {
+            for created in temp_files {
+                let _ = fs::remove_file(created);
+            }
+            return Ok(None);
+        }
+        temp_files.push(staged_path);
+        relative_args.push(Path::new(".").join(staged_name).into_os_string());
+    }
+    Ok(Some(StagedConverterInput {
+        current_dir: job.work_directory.clone(),
+        relative_args,
+        temp_files,
+    }))
 }
 
 pub(super) fn extract_hashes(
@@ -998,6 +1123,27 @@ pub(super) fn extract_hashes(
         return Err(process_failure(converter_name(format), &output));
     }
     Ok(parse_hash_records(&output.stdout))
+}
+
+#[cfg(test)]
+pub(super) fn hash_extraction_request_with_staging_for_test(
+    job: &RecoveryJob,
+    tools: &RecoveryToolPaths,
+    format: ArchiveFormat,
+    archive_paths: &[PathBuf],
+) -> Result<(ProcessRequest, Vec<PathBuf>), RecoveryError> {
+    let (request, staged) = hash_extraction_request_with_staging(
+        job,
+        tools,
+        format,
+        archive_paths,
+        &CancellationToken::default(),
+    )?;
+    let temp_files = staged
+        .as_ref()
+        .map(|input| input.temp_files.clone())
+        .unwrap_or_default();
+    Ok((request, temp_files))
 }
 
 #[cfg(test)]
@@ -1036,10 +1182,31 @@ fn hash_extraction_request_with_staging(
                 resolve_seven_zip_converter(john_dir, &tools.perl).ok_or_else(|| {
                     RecoveryError::MissingTool("7z2john.exe 或 7z2john.pl + Perl".into())
                 })?;
-            let archive_args = seven_zip_converter_archive_args(archive_paths);
+            let archive_args = if let Some(input) =
+                stage_seven_zip_converter_inputs(job, archive_paths, cancellation)?
+            {
+                current_dir = input.current_dir.clone();
+                let args = input.relative_args.clone();
+                staged = Some(input);
+                args
+            } else {
+                seven_zip_converter_archive_args(archive_paths)
+            };
             match converter {
-                SevenZipConverter::Executable(program) => (program, archive_args, false),
+                SevenZipConverter::Executable(program) => {
+                    let program = if staged.is_some() {
+                        program.canonicalize()?
+                    } else {
+                        program
+                    };
+                    (program, archive_args, false)
+                }
                 SevenZipConverter::PerlScript { perl, script } => {
+                    let (perl, script) = if staged.is_some() {
+                        (perl.canonicalize()?, script.canonicalize()?)
+                    } else {
+                        (perl, script)
+                    };
                     let mut args = vec![script.into_os_string()];
                     args.extend(archive_args);
                     (perl, args, true)
@@ -1049,7 +1216,7 @@ fn hash_extraction_request_with_staging(
         ArchiveFormat::Zip | ArchiveFormat::Rar3 | ArchiveFormat::Rar5 => {
             let input = prepare_converter_input(job, format, cancellation)?;
             current_dir = input.current_dir.clone();
-            let relative_arg = input.relative_arg.clone();
+            let relative_args = input.relative_args.clone();
             staged = Some(input);
             (
                 john_dir.join(if format == ArchiveFormat::Zip {
@@ -1057,7 +1224,7 @@ fn hash_extraction_request_with_staging(
                 } else {
                     "rar2john.exe"
                 }),
-                vec![relative_arg],
+                relative_args,
                 false,
             )
         }
@@ -1066,7 +1233,7 @@ fn hash_extraction_request_with_staging(
         return Err(RecoveryError::MissingTool(path_for_display(&program)));
     }
 
-    // Resolve before changing the child's cwd, including custom relative tool paths.
+    // Relative SevenZip tools are canonicalized above when staging changes cwd.
     let program = if format == ArchiveFormat::SevenZip {
         program
     } else {

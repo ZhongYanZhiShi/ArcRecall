@@ -12,9 +12,11 @@ use super::super::runner::CancellationToken;
 use super::{ArchiveAnalysis, ArchiveFormat, RecoveryError, ensure_not_cancelled};
 
 mod rar_volumes;
+mod seven_zip_hash;
 mod seven_zip_volumes;
 mod zip_volumes;
 
+pub(super) use seven_zip_hash::extract_truncated_seven_zip_hash;
 pub(super) use zip_volumes::{
     SingleZipInspection, ZipCryptoEntrySample, extract_zipcrypto_samples, inspect_single_zip,
     stage_compact_zip,
